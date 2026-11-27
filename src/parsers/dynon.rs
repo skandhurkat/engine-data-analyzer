@@ -1,9 +1,8 @@
 use crate::units::*;
 use arrow::array::builder::ArrayBuilder;
-use arrow::datatypes::{Schema, SchemaBuilder};
+use arrow::datatypes::{DataType, Field, Metadata, Schema, SchemaBuilder, TimeUnit};
 use regex::Regex;
 use spdlog::prelude::{debug, error, info, trace, warn};
-use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -58,25 +57,33 @@ fn parse_header(file_buf: &mut BufReader<File>) -> std::io::Result<()> {
         if f == "" {
             continue;
         }
-        let Some((field_name, unit)) = split_name_and_unit_for_field(f) else {
+        if let Ok(field) = field_from_header(f) {
+            schema_builder.push(field)
+        } else {
             error!("Could not parse {f}");
-            panic!("Could not parse {f}");
-        };
-        match unit {
-            Some(unit_str) => {
-                trace!("{field_name} = {unit_str}");
-                if let Ok(unit) = parse_unit_str(unit_str) {
-                    trace!("{field_name} ⇒ {:?}", unit);
-                } else {
-                    panic!("Not implemented: {}", unit_str)
-                }
-            }
-            None => {
-                trace!("{field_name} ⇒ no unit");
-            }
+            continue;
         }
     }
     Ok(())
+}
+
+fn field_from_header(field_header: &str) -> Result<Field, String> {
+    trace!("Parsing {field_header}");
+    let Some((field_name, unit_str)) = split_name_and_unit_for_field(field_header) else {
+        return Err(format!("Could not parse {field_header}"));
+    };
+    let unit: Option<Measurement> = match unit_str {
+        Some(unit_str_) => parse_unit_str(unit_str_)?,
+        None => None,
+    };
+    let mut meta = Metadata::new();
+    if let Some(unit_) = unit {
+        meta.insert("unit", unit_.as_str());
+    }
+    let data_type = get_datatype_and_populate_metadata_for_field(field_name, &mut meta)?;
+    let mut field = Field::new(field_name, data_type, true);
+    field.set_metadata(meta);
+    Ok(field)
 }
 
 fn split_name_and_unit_for_field(field: &str) -> Option<(&str, Option<&str>)> {
@@ -89,32 +96,87 @@ fn split_name_and_unit_for_field(field: &str) -> Option<(&str, Option<&str>)> {
     Some((field_name, unit))
 }
 
-fn parse_unit_str(unit_str: &str) -> Result<Measurement, ()> {
+fn parse_unit_str(unit_str: &str) -> Result<Option<Measurement>, String> {
     if unit_str == "deg" {
-        Ok(Measurement::Angle(AngleUnit::Degree))
+        Ok(Some(Measurement::Angle(AngleUnit::Degree)))
     } else if unit_str == "feet" || unit_str == "ft" {
-        Ok(Measurement::Length(LengthUnit::Foot))
+        Ok(Some(Measurement::Length(LengthUnit::Foot)))
     } else if unit_str == "NM" {
-        Ok(Measurement::Length(LengthUnit::NauticalMile))
+        Ok(Some(Measurement::Length(LengthUnit::NauticalMile)))
     } else if unit_str == "knots" {
-        Ok(Measurement::Velocity(VelocityUnit::Knot))
+        Ok(Some(Measurement::Velocity(VelocityUnit::Knot)))
     } else if unit_str == "ft/min" {
-        Ok(Measurement::Velocity(VelocityUnit::FootPerMinute))
+        Ok(Some(Measurement::Velocity(VelocityUnit::FootPerMinute)))
     } else if unit_str == "deg/s" {
-        Ok(Measurement::AngularVelocity(AngularVelocityUnit::DegreePerSecond))
+        Ok(Some(Measurement::AngularVelocity(
+            AngularVelocityUnit::DegreePerSecond,
+        )))
     } else if unit_str == "g" {
-        Ok(Measurement::Acceleration(AccelerationUnit::StandardGravity))
+        Ok(Some(Measurement::Acceleration(
+            AccelerationUnit::StandardGravity,
+        )))
     } else if unit_str == "%" {
-        Ok(Measurement::Ratio(RatioUnit::Percent))
-    } else if unit_str == "steps" || unit_str == "bool" {
-        Ok(Measurement::Ratio(RatioUnit::Ratio))
+        Ok(Some(Measurement::Ratio(RatioUnit::Percent)))
+    } else if unit_str == "steps" {
+        Ok(Some(Measurement::Ratio(RatioUnit::Ratio)))
     } else if unit_str == "deg C" {
-        Ok(Measurement::Temperature(TemperatureUnit::DegreeCelsius))
+        Ok(Some(Measurement::Temperature(
+            TemperatureUnit::DegreeCelsius,
+        )))
     } else if unit_str == "deg F" {
-        Ok(Measurement::Temperature(TemperatureUnit::DegreeFahrenheit))
+        Ok(Some(Measurement::Temperature(
+            TemperatureUnit::DegreeFahrenheit,
+        )))
     } else if unit_str == "inHg" {
-        Ok(Measurement::Pressure(PressureUnit::InchOfMercury))
+        Ok(Some(Measurement::Pressure(PressureUnit::InchOfMercury)))
+    } else if unit_str == "PSI" {
+        Ok(Some(Measurement::Pressure(
+            PressureUnit::PoundForcePerSquareInch,
+        )))
+    } else if unit_str == "gal/hr" {
+        Ok(Some(Measurement::VolumeRate(VolumeRateUnit::GallonPerHour)))
+    } else if unit_str == "gal" {
+        Ok(Some(Measurement::Volume(VolumeUnit::Gallon)))
+    } else if unit_str == "Sensor V" || unit_str == "V" {
+        Ok(Some(Measurement::ElectricPotential(
+            ElectricPotentialUnit::Volt,
+        )))
+    } else if unit_str == "octal" || unit_str == "bool" {
+        Ok(None)
     } else {
-        unimplemented!("Not implemented");
+        Err(format!("Failed to parse unit {unit_str}"))
+    }
+}
+
+fn get_datatype_and_populate_metadata_for_field(
+    field_name: &str,
+    meta: &mut Metadata,
+) -> Result<DataType, String> {
+    if field_name == "Session Time"
+        || field_name == "Cross Track Error"
+        || field_name == "Range to Destination"
+    {
+        Ok(DataType::Decimal32(31, 1))
+    } else if field_name == "GPS Fix Quality" || field_name == "Number of Satellites" {
+        Ok(DataType::UInt8)
+    } else if field_name == "GPS Date & Time" {
+        Ok(DataType::Date64)
+    } else if field_name == "Latitude" || field_name == "Longitude" {
+        Ok(DataType::Decimal32(8, 5))
+    } else if field_name == "GPS Altitude" {
+        Ok(DataType::Int32)
+    } else if field_name == "Ground Speed" {
+        Ok(DataType::Decimal32(10, 1))
+    } else if field_name == "Ground Track"
+        || field_name == "Mag Var"
+        || field_name == "Bearing to Destination"
+    {
+        Ok(DataType::Decimal32(4, 1))
+    } else if field_name == "Destination Waypoint ID" {
+        Ok(DataType::Binary)
+    } else if field_name == "System Time" {
+        Ok(DataType::Time32(TimeUnit::Second))
+    } else {
+        Err(format!("Could not parse field {field_name}"))
     }
 }

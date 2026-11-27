@@ -1,3 +1,5 @@
+use std::fmt;
+use std::str::FromStr;
 use uom::si::f32::*;
 
 unit! {
@@ -12,11 +14,12 @@ macro_rules! define_units {
         $(#[$enum_meta:meta])*
         $enum:ident : $quantity:ty {
             $(
-                $variant:ident => $unit:path
+                $variant:ident => $unit:path, $symbol:literal
             ),* $(,)?
         }
     ) => {
         $(#[$enum_meta])*
+        #[derive(Debug, PartialEq, Clone)]
         pub enum $enum {
             $(
                 $variant,
@@ -46,104 +49,118 @@ macro_rules! define_units {
                 }
                 to_unit.from_quantity(self.to_quantity(val))
             }
+
+            pub fn as_str(&self) -> &'static str {
+                match(self) {
+                    $(
+                        Self::$variant => $symbol,
+                    )*
+                }
+            }
+        }
+
+        impl fmt::Display for $enum {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}", self.as_str())
+            }
+        }
+
+        impl FromStr for $enum {
+            type Err = String;
+            fn from_str(s: &str) -> Result<Self, Self::Err> {
+                match s {
+                    $(
+                        $symbol => Ok(Self::$variant),
+                    )*
+                    _ => Err(format!("Unknown unit {s}"))
+                }
+            }
         }
     };
 }
 
 define_units!(
-#[derive(Debug, PartialEq)]
 RatioUnit: Ratio {
-    Ratio => uom::si::ratio::ratio,
-    Percent => uom::si::ratio::percent,
+    Ratio => uom::si::ratio::ratio, "",
+    Percent => uom::si::ratio::percent, "%",
 }
 );
 
 define_units!(
-#[derive(Debug, PartialEq)]
 AccelerationUnit: Acceleration {
-    StandardGravity => uom::si::acceleration::standard_gravity,
+    StandardGravity => uom::si::acceleration::standard_gravity, "g",
 }
 );
 
 define_units!(
-#[derive(Debug, PartialEq)]
 AngleUnit: Angle {
-    Degree => uom::si::angle::degree,
+    Degree => uom::si::angle::degree, "°",
 }
 );
 
 define_units!(
-#[derive(Debug, PartialEq)]
 AngularVelocityUnit: AngularVelocity {
-    DegreePerSecond => uom::si::angular_velocity::degree_per_second,
-    RevolutionPerMinute => uom::si::angular_velocity::revolution_per_minute,
+    DegreePerSecond => uom::si::angular_velocity::degree_per_second, "°/s",
+    RevolutionPerMinute => uom::si::angular_velocity::revolution_per_minute, "rpm",
 }
 );
 
 define_units!(
-#[derive(Debug, PartialEq)]
 ElectricCurrentUnit: ElectricCurrent {
-    Ampere => uom::si::electric_current::ampere,
+    Ampere => uom::si::electric_current::ampere, "A",
 }
 );
 
 define_units!(
-#[derive(Debug, PartialEq)]
 ElectricPotentialUnit: ElectricPotential {
-    Volt => uom::si::electric_potential::volt,
+    Volt => uom::si::electric_potential::volt, "V",
 }
 );
 
 define_units!(
-#[derive(Debug, PartialEq)]
 LengthUnit: Length {
-    Foot => uom::si::length::foot,
-    Kilometer => uom::si::length::kilometer,
-    StatuteMile => uom::si::length::mile,
-    NauticalMile => uom::si::length::nautical_mile,
+    Foot => uom::si::length::foot, "ft",
+    Kilometer => uom::si::length::kilometer, "km",
+    StatuteMile => uom::si::length::mile, "sm",
+    NauticalMile => uom::si::length::nautical_mile, "nm",
 }
 );
 
 define_units!(
-#[derive(Debug, PartialEq)]
 PressureUnit: Pressure {
-    HectoPascal => uom::si::pressure::pascal,
-    InchOfMercury => uom::si::pressure::inch_of_mercury,
-    PoundForcePerSquareInch => uom::si::pressure::pound_force_per_square_inch,
+    HectoPascal => uom::si::pressure::pascal, "hPa",
+    InchOfMercury => uom::si::pressure::inch_of_mercury, "in Hg",
+    PoundForcePerSquareInch => uom::si::pressure::pound_force_per_square_inch, "psi",
 }
 );
 
 define_units!(
-#[derive(Debug, PartialEq)]
 TemperatureUnit: ThermodynamicTemperature {
-    DegreeCelsius => uom::si::thermodynamic_temperature::degree_celsius,
-    DegreeFahrenheit => uom::si::thermodynamic_temperature::degree_fahrenheit,
+    DegreeCelsius => uom::si::thermodynamic_temperature::degree_celsius, "℃",
+    DegreeFahrenheit => uom::si::thermodynamic_temperature::degree_fahrenheit, "℉",
 }
 );
 
 define_units!(
-#[derive(Debug, PartialEq)]
 VelocityUnit: Velocity {
-    FootPerMinute => uom::si::velocity::foot_per_minute,
-    KilometerPerHour => uom::si::velocity::kilometer_per_hour,
-    Knot => uom::si::velocity::knot,
-    StatuteMilePerHour => uom::si::velocity::mile_per_hour,
+    FootPerMinute => uom::si::velocity::foot_per_minute, "ft/min",
+    KilometerPerHour => uom::si::velocity::kilometer_per_hour, "km/h",
+    Knot => uom::si::velocity::knot, "kt",
+    StatuteMilePerHour => uom::si::velocity::mile_per_hour, "mph",
 }
 );
 
 define_units!(
-#[derive(Debug, PartialEq)]
 VolumeUnit: Volume {
-    Gallon => uom::si::volume::gallon,
-    Liter => uom::si::volume::liter,
+    Gallon => uom::si::volume::gallon, "gal",
+    Liter => uom::si::volume::liter, "l",
 }
 );
 
 define_units!(
-#[derive(Debug, PartialEq)]
 VolumeRateUnit: VolumeRate {
-    GallonPerHour => gallon_per_hour,
-    LiterPerHour => liter_per_hour,
+    GallonPerHour => gallon_per_hour, "gph",
+    LiterPerHour => liter_per_hour, "l/h"
 }
 );
 
@@ -176,6 +193,26 @@ macro_rules! measurement {
 
                     _ => None,
                 }
+            }
+
+            pub fn as_str(&self) -> &'static str {
+                match self {
+                    $(
+                        Self::$variant(v) => v.as_str(),
+                    )*
+                }
+            }
+        }
+
+        impl FromStr for Measurement {
+            type Err = String;
+            fn from_str(s: &str) -> Result<Measurement, Self::Err> {
+                $(
+                    if let Ok(unit) = s.parse::<$unit_type>() {
+                        return Ok(Self::$variant(unit))
+                    }
+                )*
+                Err(format!("Could not parse unit {s}"))
             }
         }
     };
