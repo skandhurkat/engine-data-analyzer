@@ -4,6 +4,7 @@ extern crate uom;
 use clap::{ArgAction, Parser};
 
 pub mod parsers;
+pub mod schema;
 pub mod units;
 
 use parsers::dynon::*;

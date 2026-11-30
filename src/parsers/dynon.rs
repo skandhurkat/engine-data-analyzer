@@ -1,8 +1,12 @@
+use crate::schema::*;
 use crate::units::*;
-use arrow::array::builder::ArrayBuilder;
-use arrow::datatypes::{DataType, Field, Metadata, Schema, SchemaBuilder, TimeUnit};
+use arrow::compute::concat_batches;
+use arrow::csv::ReaderBuilder;
+use arrow::datatypes::{DataType, Field, Metadata, Schema, SchemaBuilder};
+use arrow::record_batch::RecordBatch;
 use regex::Regex;
 use spdlog::prelude::{debug, error, info, trace, warn};
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
@@ -10,13 +14,29 @@ use std::sync::{Arc, LazyLock};
 
 pub struct ParsedData {}
 
-pub fn try_parse_dynon<P>(file_path: P) -> std::io::Result<ParsedData>
+pub fn try_parse_dynon<P>(file_path: P) -> Result<RecordBatch, Box<dyn std::error::Error>>
 where
-    P: AsRef<Path>,
+    P: AsRef<Path> + std::fmt::Debug,
 {
-    let mut file_buf = open_file(file_path)?;
-    let _ = parse_header(&mut file_buf)?;
-    Ok(ParsedData {})
+    let mut file_buf = open_file(&file_path)?;
+    debug!("Reading header from {:?}", file_path);
+    let (schema_, columns_to_parse) = parse_header(&mut file_buf)?;
+    let schema = Arc::new(schema_);
+    debug!("Read header, constructing CSV reader");
+    trace!("Schema: {schema}");
+    trace!("Columns to parse: {:?}", &columns_to_parse);
+    let mut csv_reader = ReaderBuilder::new(schema)
+        .with_projection(columns_to_parse)
+        .with_truncated_rows(true)
+        .build_buffered(file_buf)
+        .unwrap();
+    debug!("CSV reader constructed, reading file");
+    let mut batches = Vec::new();
+    while let Some(batch) = csv_reader.next() {
+        batches.push(batch?);
+    }
+    let concatenated = concat_batches(&csv_reader.schema(), &batches)?;
+    Ok(concatenated)
 }
 
 fn open_file<P>(file_path: P) -> std::io::Result<BufReader<File>>
@@ -27,14 +47,7 @@ where
     Ok(BufReader::new(file))
 }
 
-struct Parser {
-    schema: Arc<Schema>,
-    builders: Vec<Box<dyn ArrayBuilder>>,
-    parsers: Vec<Box<dyn Fn(&str)>>,
-    column_factory: Vec<Box<dyn Fn()>>,
-}
-
-fn parse_header(file_buf: &mut BufReader<File>) -> std::io::Result<()> {
+fn parse_header(file_buf: &mut BufReader<File>) -> std::io::Result<(Schema, Vec<usize>)> {
     let mut lines = file_buf.lines();
 
     let Some(Ok(header)) = lines.next() else {
@@ -45,6 +58,7 @@ fn parse_header(file_buf: &mut BufReader<File>) -> std::io::Result<()> {
     };
 
     let fields = header.split(',').map(|s| s.trim());
+    let mut fields_to_parse: Vec<usize> = Vec::new();
 
     let mut schema_builder = SchemaBuilder::new();
     for (i, f) in fields.enumerate() {
@@ -55,35 +69,55 @@ fn parse_header(file_buf: &mut BufReader<File>) -> std::io::Result<()> {
             ));
         }
         if f == "" {
+            schema_builder.push(Field::new(f, DataType::Null, true));
             continue;
         }
-        if let Ok(field) = field_from_header(f) {
-            schema_builder.push(field)
-        } else {
-            error!("Could not parse {f}");
-            continue;
+        let field_ = field_from_header(f);
+        match field_ {
+            Ok(field) => {
+                if field.is_none() {
+                    trace!("Skipping field {f}");
+                    schema_builder.push(Field::new(f, DataType::Null, true));
+                } else {
+                    schema_builder.push(field.unwrap());
+                    fields_to_parse.push(i);
+                }
+            }
+            Err(e) => {
+                error!("{e}");
+                schema_builder.push(Field::new(f, DataType::Null, true));
+                continue;
+            }
         }
     }
-    Ok(())
+    Ok((schema_builder.finish(), fields_to_parse))
 }
 
-fn field_from_header(field_header: &str) -> Result<Field, String> {
+fn field_from_header(field_header: &str) -> Result<Option<Field>, String> {
     trace!("Parsing {field_header}");
     let Some((field_name, unit_str)) = split_name_and_unit_for_field(field_header) else {
         return Err(format!("Could not parse {field_header}"));
     };
     let unit: Option<Measurement> = match unit_str {
         Some(unit_str_) => parse_unit_str(unit_str_)?,
-        None => None,
+        None => {
+            if let Some(implicit_unit) = infer_implicit_unit_for_field(field_name) {
+                Some(implicit_unit)
+            } else {
+                None
+            }
+        }
     };
     let mut meta = Metadata::new();
-    if let Some(unit_) = unit {
-        meta.insert("unit", unit_.as_str());
+    if unit.is_some() {
+        meta.insert("unit", unit.unwrap().as_str());
     }
-    let data_type = get_datatype_and_populate_metadata_for_field(field_name, &mut meta)?;
+    let Some(data_type) = get_datatype_for_field(field_name)? else {
+        return Ok(None);
+    };
     let mut field = Field::new(field_name, data_type, true);
     field.set_metadata(meta);
-    Ok(field)
+    Ok(Some(field))
 }
 
 fn split_name_and_unit_for_field(field: &str) -> Option<(&str, Option<&str>)> {
@@ -97,86 +131,213 @@ fn split_name_and_unit_for_field(field: &str) -> Option<(&str, Option<&str>)> {
 }
 
 fn parse_unit_str(unit_str: &str) -> Result<Option<Measurement>, String> {
-    if unit_str == "deg" {
-        Ok(Some(Measurement::Angle(AngleUnit::Degree)))
-    } else if unit_str == "feet" || unit_str == "ft" {
-        Ok(Some(Measurement::Length(LengthUnit::Foot)))
-    } else if unit_str == "NM" {
-        Ok(Some(Measurement::Length(LengthUnit::NauticalMile)))
-    } else if unit_str == "knots" {
-        Ok(Some(Measurement::Velocity(VelocityUnit::Knot)))
-    } else if unit_str == "ft/min" {
-        Ok(Some(Measurement::Velocity(VelocityUnit::FootPerMinute)))
-    } else if unit_str == "deg/s" {
-        Ok(Some(Measurement::AngularVelocity(
-            AngularVelocityUnit::DegreePerSecond,
-        )))
-    } else if unit_str == "g" {
-        Ok(Some(Measurement::Acceleration(
-            AccelerationUnit::StandardGravity,
-        )))
-    } else if unit_str == "%" {
-        Ok(Some(Measurement::Ratio(RatioUnit::Percent)))
-    } else if unit_str == "steps" {
-        Ok(Some(Measurement::Ratio(RatioUnit::Ratio)))
-    } else if unit_str == "deg C" {
-        Ok(Some(Measurement::Temperature(
-            TemperatureUnit::DegreeCelsius,
-        )))
-    } else if unit_str == "deg F" {
-        Ok(Some(Measurement::Temperature(
-            TemperatureUnit::DegreeFahrenheit,
-        )))
-    } else if unit_str == "inHg" {
-        Ok(Some(Measurement::Pressure(PressureUnit::InchOfMercury)))
-    } else if unit_str == "PSI" {
-        Ok(Some(Measurement::Pressure(
-            PressureUnit::PoundForcePerSquareInch,
-        )))
-    } else if unit_str == "gal/hr" {
-        Ok(Some(Measurement::VolumeRate(VolumeRateUnit::GallonPerHour)))
-    } else if unit_str == "gal" {
-        Ok(Some(Measurement::Volume(VolumeUnit::Gallon)))
-    } else if unit_str == "Sensor V" || unit_str == "V" {
-        Ok(Some(Measurement::ElectricPotential(
-            ElectricPotentialUnit::Volt,
-        )))
-    } else if unit_str == "octal" || unit_str == "bool" {
-        Ok(None)
+    static UNIT_PARSER_MAP: LazyLock<HashMap<&str, Measurement>> = LazyLock::new(|| {
+        HashMap::from([
+            ("deg", Measurement::Angle(AngleUnit::Degree)),
+            ("feet", Measurement::Length(LengthUnit::Foot)),
+            ("ft", Measurement::Length(LengthUnit::Foot)),
+            ("NM", Measurement::Length(LengthUnit::NauticalMile)),
+            ("knots", Measurement::Velocity(VelocityUnit::Knot)),
+            ("ft/min", Measurement::Velocity(VelocityUnit::FootPerMinute)),
+            (
+                "deg/s",
+                Measurement::AngularVelocity(AngularVelocityUnit::DegreePerSecond),
+            ),
+            (
+                "g",
+                Measurement::Acceleration(AccelerationUnit::StandardGravity),
+            ),
+            ("%", Measurement::Ratio(RatioUnit::Percent)),
+            (
+                "deg C",
+                Measurement::Temperature(TemperatureUnit::DegreeCelsius),
+            ),
+            (
+                "deg F",
+                Measurement::Temperature(TemperatureUnit::DegreeFahrenheit),
+            ),
+            ("inHg", Measurement::Pressure(PressureUnit::InchOfMercury)),
+            (
+                "PSI",
+                Measurement::Pressure(PressureUnit::PoundForcePerSquareInch),
+            ),
+            (
+                "gal/hr",
+                Measurement::VolumeRate(VolumeRateUnit::GallonPerHour),
+            ),
+            ("gal", Measurement::Volume(VolumeUnit::Gallon)),
+            (
+                "Sensor V",
+                Measurement::ElectricPotential(ElectricPotentialUnit::Volt),
+            ),
+            (
+                "V",
+                Measurement::ElectricPotential(ElectricPotentialUnit::Volt),
+            ),
+        ])
+    });
+
+    static NON_UNIT_SET: LazyLock<HashSet<&str>> =
+        LazyLock::new(|| HashSet::from(["steps", "octal", "bool"]));
+
+    if let Some(&unit) = UNIT_PARSER_MAP.get(unit_str) {
+        return Ok(Some(unit));
+    } else if NON_UNIT_SET.contains(unit_str) {
+        return Ok(None);
     } else {
-        Err(format!("Failed to parse unit {unit_str}"))
+        return Err(format!("Failed to parse unit {unit_str}"));
     }
 }
 
-fn get_datatype_and_populate_metadata_for_field(
-    field_name: &str,
-    meta: &mut Metadata,
-) -> Result<DataType, String> {
-    if field_name == "Session Time"
-        || field_name == "Cross Track Error"
-        || field_name == "Range to Destination"
+fn get_datatype_for_field(field_name: &str) -> Result<Option<DataType>, String> {
+    static COLUMN_DATATYPES: LazyLock<HashMap<&str, DataType>> = LazyLock::new(|| {
+        HashMap::from([
+            ("Session Time", DOUBLE_DECIMAL_TYPE),
+            ("GPS Date & Time", DataType::Date64),
+            ("Latitude", LAT_LONG_TYPE),
+            ("Longitude", LAT_LONG_TYPE),
+            ("GPS Altitude", DataType::Int32),
+            ("Pressure Altitude", DataType::Int32),
+            ("Ground Speed", SPEED_TYPE),
+            ("Indicated Airspeed", SPEED_TYPE),
+            ("True Airspeed", SPEED_TYPE),
+            ("Ground Track", COMPASS_HEADING_TYPE),
+            ("Magnetic Heading", COMPASS_HEADING_TYPE),
+            ("Mag Var", COMPASS_HEADING_TYPE),
+            ("Pitch", COMPASS_HEADING_TYPE),
+            ("Roll", COMPASS_HEADING_TYPE),
+            ("Turn Rate", SPEED_TYPE),
+            ("Lateral Accel", DOUBLE_DECIMAL_TYPE),
+            ("Vertical Accel", SINGLE_DECIMAL_TYPE),
+            ("Vertical Speed", SPEED_TYPE),
+            ("AP Engaged", DataType::UInt8),
+            ("AP Roll Mode", DataType::UInt8),
+            ("Oil Pressure", DataType::Int16),
+            ("Oil Temp", DataType::Int16),
+            ("Manifold Pressure", SINGLE_DECIMAL_TYPE),
+            ("Fuel Pressure", SINGLE_DECIMAL_TYPE),
+            ("Fuel Remaining", SINGLE_DECIMAL_TYPE),
+            ("Amps", SINGLE_DECIMAL_TYPE),
+            ("Hobbs Time", SINGLE_DECIMAL_TYPE),
+            ("Tach Time", SINGLE_DECIMAL_TYPE),
+            ("Percent Power", DataType::UInt8),
+        ])
+    });
+
+    static COLUMN_DATATYPE_REGEXES: LazyLock<Vec<(Regex, DataType)>> = LazyLock::new(|| {
+        vec![
+            (
+                Regex::new(r"AP (Roll|Pitch|Yaw) (Force|Position)").unwrap(),
+                DataType::Int16,
+            ),
+            (
+                Regex::new(r"AP (Roll|Pitch|Yaw) Slip").unwrap(),
+                DataType::UInt8,
+            ),
+            (Regex::new(r"RPM [LR]").unwrap(), DataType::UInt16),
+            (
+                Regex::new(r"(Total )?Fuel Flow( \d+)?").unwrap(),
+                SINGLE_DECIMAL_TYPE,
+            ),
+            (Regex::new(r"Fuel Level [LR]").unwrap(), SINGLE_DECIMAL_TYPE),
+            (Regex::new(r"Volts \d+").unwrap(), SINGLE_DECIMAL_TYPE),
+            (Regex::new(r"(CHT|EGT) \d+").unwrap(), DataType::Int16),
+        ]
+    });
+
+    static SKIP_PARSE_COLUMNS: LazyLock<HashSet<&str>> = LazyLock::new(|| {
+        HashSet::from([
+            "GPS Fix Quality",
+            "Number of Satellites",
+            "Cross Track Error",
+            "Destination Waypoint ID",
+            "Range to Destination",
+            "Bearing to Destination",
+            "System Time",
+            "Angle of Attack",
+            "OAT",
+            "Barometer Setting",
+            "Density Altitude",
+            "Wind Direction",
+            "Wind Speed",
+            "Heading Bug",
+            "Altitude Bug",
+            "Airspeed Bug",
+            "Vertical Speed Bug",
+            "Course",
+            "Glideslope",
+            "ELEV POSITION",
+            "FLAPS POSITION",
+            "PHEAT CONTACT",
+            "FUEL PRESSURE",
+            "Contacts",
+            "EGT Leaning State",
+        ])
+    });
+
+    static SKIP_REGEXES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
+        vec![
+            Regex::new(r"CDI.+").unwrap(),
+            Regex::new(r"Transponder.+").unwrap(),
+            Regex::new(r"Thermocouple.+").unwrap(),
+            Regex::new(r"GP Input.+").unwrap(),
+            Regex::new(r"(LEFT|RIGHT) LEVEL").unwrap(),
+            Regex::new(r"OIL (PRESSURE|TEMPERATURE)").unwrap(),
+        ]
+    });
+
+    if SKIP_PARSE_COLUMNS.contains(field_name)
+        || SKIP_REGEXES.iter().any(|re| re.is_match(&field_name))
     {
-        Ok(DataType::Decimal32(31, 1))
-    } else if field_name == "GPS Fix Quality" || field_name == "Number of Satellites" {
-        Ok(DataType::UInt8)
-    } else if field_name == "GPS Date & Time" {
-        Ok(DataType::Date64)
-    } else if field_name == "Latitude" || field_name == "Longitude" {
-        Ok(DataType::Decimal32(8, 5))
-    } else if field_name == "GPS Altitude" {
-        Ok(DataType::Int32)
-    } else if field_name == "Ground Speed" {
-        Ok(DataType::Decimal32(10, 1))
-    } else if field_name == "Ground Track"
-        || field_name == "Mag Var"
-        || field_name == "Bearing to Destination"
-    {
-        Ok(DataType::Decimal32(4, 1))
-    } else if field_name == "Destination Waypoint ID" {
-        Ok(DataType::Binary)
-    } else if field_name == "System Time" {
-        Ok(DataType::Time32(TimeUnit::Second))
-    } else {
-        Err(format!("Could not parse field {field_name}"))
+        return Ok(None);
     }
+    if let Some(data_type) = COLUMN_DATATYPES.get(field_name).or_else(|| {
+        COLUMN_DATATYPE_REGEXES
+            .iter()
+            .find(|(re, _)| re.is_match(field_name))
+            .map(|(_, data_type)| data_type)
+    }) {
+        return Ok(Some(data_type.clone()));
+    }
+
+    return Err(format!("Unknown field name {field_name}"));
+}
+
+fn infer_implicit_unit_for_field(field_name: &str) -> Option<Measurement> {
+    static COLUMN_IMPLICIT_UNIT: LazyLock<HashMap<&str, Measurement>> = LazyLock::new(|| {
+        HashMap::from([
+            (
+                "Hobbs Time",
+                Measurement::Time(crate::units::TimeUnit::Hour),
+            ),
+            ("Tach Time", Measurement::Time(crate::units::TimeUnit::Hour)),
+            (
+                "Amps",
+                Measurement::ElectricCurrent(ElectricCurrentUnit::Ampere),
+            ),
+        ])
+    });
+
+    static COLUMN_IMPLICIT_UNIT_REGEXES: LazyLock<Vec<(Regex, Measurement)>> =
+        LazyLock::new(|| {
+            vec![
+                (
+                    Regex::new(r"RPM [LR]").unwrap(),
+                    Measurement::AngularVelocity(AngularVelocityUnit::RevolutionPerMinute),
+                ),
+                (
+                    Regex::new(r"Volts \d+").unwrap(),
+                    Measurement::ElectricPotential(ElectricPotentialUnit::Volt),
+                ),
+            ]
+        });
+
+    if let Some(unit) = COLUMN_IMPLICIT_UNIT.get(field_name) {
+        return Some(unit.clone());
+    }
+
+    return COLUMN_IMPLICIT_UNIT_REGEXES
+        .iter()
+        .find(|(re, _)| re.is_match(field_name))
+        .map(|(_, unit)| unit.clone());
 }

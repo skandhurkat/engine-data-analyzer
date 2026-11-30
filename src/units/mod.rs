@@ -19,7 +19,7 @@ macro_rules! define_units {
         }
     ) => {
         $(#[$enum_meta])*
-        #[derive(Debug, PartialEq, Clone)]
+        #[derive(Debug, PartialEq, Clone, Copy)]
         pub enum $enum {
             $(
                 $variant,
@@ -164,13 +164,22 @@ VolumeRateUnit: VolumeRate {
 }
 );
 
+define_units!(
+TimeUnit: Time {
+    MilliSecond => uom::si::time::millisecond, "ms",
+    Second => uom::si::time::second, "s",
+    Minute => uom::si::time::minute, "min",
+    Hour => uom::si::time::hour, "hr",
+}
+);
+
 macro_rules! measurement {
     (
         $(
             $variant:ident($unit_type:ty)
         ),* $(,)?
     ) => {
-        #[derive(Debug)]
+        #[derive(Debug, PartialEq, Clone, Copy)]
         pub enum Measurement {
             $(
                 $variant($unit_type),
@@ -204,6 +213,12 @@ macro_rules! measurement {
             }
         }
 
+        impl fmt::Display for Measurement {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}", self.as_str())
+            }
+        }
+
         impl FromStr for Measurement {
             type Err = String;
             fn from_str(s: &str) -> Result<Measurement, Self::Err> {
@@ -231,6 +246,7 @@ measurement! {
     Velocity(VelocityUnit),
     Volume(VolumeUnit),
     VolumeRate(VolumeRateUnit),
+    Time(TimeUnit),
 }
 
 #[cfg(test)]
