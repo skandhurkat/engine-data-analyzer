@@ -41,7 +41,13 @@ fn main() {
 
     let res = try_parse_dynon(file_path);
     match res {
-        Ok(_) => {}
+        Ok(record_batches) => {
+            println!(
+                "Detected {:?} frames, total rows: {:?}",
+                record_batches.len(),
+                record_batches.iter().map(|rb| rb.num_rows()).sum::<usize>()
+            );
+        }
         Err(error) => panic!("{error}"),
     }
 }
