@@ -1,6 +1,5 @@
 use crate::schema::*;
 use crate::units::*;
-use arrow::array::{Array, AsArray, Date64Array, Date64Builder, Decimal32Array};
 use arrow::compute::concat_batches;
 use arrow::csv::ReaderBuilder;
 use arrow::datatypes::{DataType, Field, Metadata, Schema, SchemaBuilder};
@@ -26,19 +25,14 @@ where
     debug!("Read header, constructing CSV reader");
     trace!("Schema: {schema}");
     trace!("Columns to parse: {:?}", &columns_to_parse);
-    let raw_record_batches = parse_csv(
+    let record_batches = parse_csv(
         &mut file_buf,
         schema.clone(),
         num_fields,
         columns_to_parse.clone(),
     )?;
-    trace!(
-        "CSV parsed, {:?} sessions detected. Normalizing sessions",
-        raw_record_batches.len()
-    );
-    let normalized_batches = normalize_record_batches(&raw_record_batches)?;
-    trace!("Normalization complete");
-    Ok(normalized_batches)
+    trace!("CSV parsed, {:?} sessions detected", record_batches.len());
+    Ok(record_batches)
 }
 
 fn open_file<P>(file_path: P) -> std::io::Result<BufReader<File>>
@@ -419,93 +413,4 @@ fn flush_csv_decoder(
     )?);
     pending_records.clear();
     Ok(())
-}
-
-fn normalize_record_batches(
-    pre_normalized_record_batches: &Vec<RecordBatch>,
-) -> arrow::error::Result<Vec<RecordBatch>> {
-    let mut normalized_record_batches: Vec<RecordBatch> = Vec::new();
-    for (i, rb) in pre_normalized_record_batches.iter().enumerate() {
-        trace!("Processing session {i}");
-        let Some(session_time_col) = rb.column_by_name("Session Time") else {
-            panic!("Something went wrong, Session Time not found in data record");
-        };
-        let Some(date_col) = rb.column_by_name("GPS Date & Time") else {
-            panic!("Something went wrong, GPS Date & Time not found in data record");
-        };
-        trace!("Interpolating date and time for session {i}");
-        let interpolated_date_col = Arc::new(interpolate_null_dates(
-            session_time_col.as_primitive(),
-            date_col.as_primitive(),
-        ));
-        trace!("Date interpolation completed, normalizing schema");
-
-        let mut fields: Vec<Arc<Field>> = Vec::new();
-        let mut columns: Vec<Arc<dyn Array>> = Vec::new();
-        for (f, c) in rb.schema().fields().iter().zip(rb.columns().iter()) {
-            if f.name() == "Session Time" {
-                continue;
-            } else if f.name() == "GPS Date & Time" {
-                fields.push(Arc::new(f.as_ref().clone().with_name("Date & Time")));
-                columns.push(interpolated_date_col.clone());
-            } else {
-                fields.push(f.clone());
-                columns.push(c.clone());
-            }
-        }
-        normalized_record_batches.push(RecordBatch::try_new(
-            Arc::new(Schema::new(fields)),
-            columns,
-        )?);
-        trace!("Finished processing session {i}");
-    }
-    Ok(normalized_record_batches)
-}
-
-fn interpolate_null_dates(session_time: &Decimal32Array, date: &Date64Array) -> Date64Array {
-    let (m, c) = get_linear_fit_for_session_time_and_date(session_time, date);
-    trace!("Using the following parameters for interpolating dates: ({m}, {c})");
-
-    let mut date_builder = Date64Builder::new();
-
-    for (s, d) in session_time.iter().zip(date.iter()) {
-        if let Some(d_) = d {
-            date_builder.append_value(d_);
-        } else {
-            let d_ = (m * (s.unwrap() as f64) + c) as i64;
-            date_builder.append_value(d_);
-        }
-    }
-    date_builder.finish()
-}
-
-fn get_linear_fit_for_session_time_and_date(
-    session_time: &Decimal32Array,
-    date: &Date64Array,
-) -> (f64, f64) {
-    let mut sum_s_d: f64 = 0.0;
-    let mut sum_s: f64 = 0.0;
-    let mut sum_s_sq: f64 = 0.0;
-    let mut sum_d: f64 = 0.0;
-    let mut not_null_count: usize = 0;
-    let mut smallest_date: f64 = 0.0;
-    for (s, d) in session_time.iter().zip(date.iter()) {
-        if !d.is_none() {
-            not_null_count = not_null_count + 1;
-            let s_: f64 = s.unwrap() as f64;
-            let mut d_: f64 = d.unwrap() as f64;
-            if smallest_date == 0.0 {
-                smallest_date = d_;
-            }
-            d_ = d_ - smallest_date;
-            sum_s_d = sum_s_d + s_ * d_;
-            sum_s = sum_s + s_;
-            sum_s_sq = sum_s_sq + s_ * s_;
-            sum_d = sum_d + d_;
-        }
-    }
-    let n = not_null_count as f64;
-    let m = (n * sum_s_d - sum_s * sum_d) / (n * sum_s_sq - sum_s * sum_s);
-    let c = (sum_d - m * sum_s) / n + smallest_date;
-    (m, c)
 }
