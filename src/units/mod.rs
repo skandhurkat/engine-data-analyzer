@@ -27,7 +27,7 @@ macro_rules! define_units {
         }
 
         impl $enum {
-            fn to_quantity(&self, val: f32) -> $quantity {
+            fn to_quantity(self, val: f32) -> $quantity {
                 match self {
                     $(
                         Self::$variant => <$quantity>::new::<$unit>(val),
@@ -35,7 +35,7 @@ macro_rules! define_units {
                 }
             }
 
-            fn from_quantity(&self, val: $quantity) -> f32 {
+            fn convert_from(&self, val: $quantity) -> f32 {
                 match self {
                     $(
                         Self::$variant => val.get::<$unit>(),
@@ -47,7 +47,7 @@ macro_rules! define_units {
                 if *self == *to_unit {
                     return val;
                 }
-                to_unit.from_quantity(self.to_quantity(val))
+                to_unit.convert_from(self.to_quantity(val))
             }
 
             pub fn as_str(&self) -> &'static str {

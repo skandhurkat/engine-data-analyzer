@@ -1,9 +1,7 @@
 use crate::schema::*;
 use crate::units::*;
-use arrow::array::builder::{ArrayBuilder, make_builder};
 use arrow::compute::concat_batches;
 use arrow::csv::ReaderBuilder;
-use arrow::csv::reader::Decoder;
 use arrow::datatypes::{DataType, Field, Metadata, Schema, SchemaBuilder};
 use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
@@ -65,17 +63,17 @@ fn parse_header(file_buf: &mut BufReader<File>) -> std::io::Result<(Schema, usiz
                 "Not a Dynon file, does not start with Session Time as the first field",
             ));
         }
-        if f == "" {
+        if f.is_empty() {
             continue;
         }
         let field_ = field_from_header(f);
         match field_ {
             Ok(field) => {
-                if field.is_none() {
-                    trace!("Skipping field {f}");
-                } else {
-                    schema_builder.push(field.unwrap());
+                if let Some(field_unwrapped) = field {
+                    schema_builder.push(field_unwrapped);
                     fields_to_parse.push(i);
+                } else {
+                    trace!("Skipping field {f}");
                 }
             }
             Err(e) => {
@@ -103,7 +101,7 @@ fn parse_csv(
     for (index, line_) in file_buf.lines().enumerate() {
         let line = line_?;
         if line.matches(',').count() != num_commas {
-            trace!("Skipping incomplete line at index {index}: {line}");
+            trace!("Skipping incomplete line at index {index}");
             continue;
         }
 
@@ -179,17 +177,11 @@ fn field_from_header(field_header: &str) -> Result<Option<Field>, String> {
     };
     let unit: Option<Measurement> = match unit_str {
         Some(unit_str_) => parse_unit_str(unit_str_)?,
-        None => {
-            if let Some(implicit_unit) = infer_implicit_unit_for_field(field_name) {
-                Some(implicit_unit)
-            } else {
-                None
-            }
-        }
+        None => infer_implicit_unit_for_field(field_name),
     };
     let mut meta = Metadata::new();
-    if unit.is_some() {
-        meta.insert("unit", unit.unwrap().as_str());
+    if let Some(unit_unwrapped) = unit {
+        meta.insert("unit", unit_unwrapped.as_str());
     }
     let Some(data_type) = get_datatype_for_field(field_name)? else {
         return Ok(None);
@@ -205,7 +197,7 @@ fn split_name_and_unit_for_field(field: &str) -> Option<(&str, Option<&str>)> {
     let captures = SPLIT_REGEX.captures(field).unwrap();
     assert!(captures.len() <= 3, "Assertion {} <= 3", captures.len());
     let field_name: &str = captures.get(1)?.as_str();
-    let unit: Option<&str> = captures.get(2).map_or(None, |m| Some(m.as_str()));
+    let unit: Option<&str> = captures.get(2).map(|m| m.as_str());
     Some((field_name, unit))
 }
 
@@ -260,11 +252,11 @@ fn parse_unit_str(unit_str: &str) -> Result<Option<Measurement>, String> {
         LazyLock::new(|| HashSet::from(["steps", "octal", "bool"]));
 
     if let Some(&unit) = UNIT_PARSER_MAP.get(unit_str) {
-        return Ok(Some(unit));
+        Ok(Some(unit))
     } else if NON_UNIT_SET.contains(unit_str) {
-        return Ok(None);
+        Ok(None)
     } else {
-        return Err(format!("Failed to parse unit {unit_str}"));
+        Err(format!("Failed to parse unit {unit_str}"))
     }
 }
 
@@ -366,7 +358,7 @@ fn get_datatype_for_field(field_name: &str) -> Result<Option<DataType>, String> 
     });
 
     if SKIP_PARSE_COLUMNS.contains(field_name)
-        || SKIP_REGEXES.iter().any(|re| re.is_match(&field_name))
+        || SKIP_REGEXES.iter().any(|re| re.is_match(field_name))
     {
         return Ok(None);
     }
@@ -379,7 +371,7 @@ fn get_datatype_for_field(field_name: &str) -> Result<Option<DataType>, String> 
         return Ok(Some(data_type.clone()));
     }
 
-    return Err(format!("Unknown field name {field_name}"));
+    Err(format!("Unknown field name {field_name}"))
 }
 
 fn infer_implicit_unit_for_field(field_name: &str) -> Option<Measurement> {
@@ -412,11 +404,11 @@ fn infer_implicit_unit_for_field(field_name: &str) -> Option<Measurement> {
         });
 
     if let Some(unit) = COLUMN_IMPLICIT_UNIT.get(field_name) {
-        return Some(unit.clone());
+        return Some(*unit);
     }
 
-    return COLUMN_IMPLICIT_UNIT_REGEXES
+    COLUMN_IMPLICIT_UNIT_REGEXES
         .iter()
         .find(|(re, _)| re.is_match(field_name))
-        .map(|(_, unit)| unit.clone());
+        .map(|(_, unit)| *unit)
 }
