@@ -23,7 +23,7 @@ where
     let (schema_, num_fields, columns_to_parse) = parse_header(&mut file_buf)?;
     let schema = Arc::new(schema_);
     debug!("Read header, constructing CSV reader");
-    trace!("Schema: {schema}");
+    trace!("Schema: {schema}, metadata: {:?}", schema.metadata());
     trace!("Columns to parse: {:?}", &columns_to_parse);
     let record_batches = parse_csv(
         &mut file_buf,
@@ -58,6 +58,7 @@ fn parse_header(file_buf: &mut BufReader<File>) -> std::io::Result<(Schema, usiz
     let mut fields_to_parse: Vec<usize> = Vec::new();
 
     let mut schema_builder = SchemaBuilder::new();
+    schema_builder.metadata_mut().insert("vendor", "Dynon");
     for (i, f) in fields.enumerate() {
         if i == 0 && f != "Session Time" {
             return Err(std::io::Error::new(
@@ -92,19 +93,17 @@ fn field_from_header(field_header: &str) -> Result<Option<Field>, String> {
     let Some((field_name, unit_str)) = split_name_and_unit_for_field(field_header) else {
         return Err(format!("Could not parse {field_header}"));
     };
-    let unit: Option<Measurement> = match unit_str {
-        Some(unit_str_) => parse_unit_str(unit_str_)?,
-        None => infer_implicit_unit_for_field(field_name),
-    };
-    let mut meta = Metadata::new();
-    if let Some(unit_unwrapped) = unit {
-        meta.insert("unit", unit_unwrapped.as_str());
-    }
     let Some(data_type) = get_datatype_for_field(field_name)? else {
         return Ok(None);
     };
     let mut field = Field::new(field_name, data_type, true);
-    field.set_metadata(meta);
+    let unit: Option<Measurement> = match unit_str {
+        Some(unit_str_) => parse_unit_str(unit_str_)?,
+        None => infer_implicit_unit_for_field(field_name),
+    };
+    if let Some(unit_unwrapped) = unit {
+        field.metadata_mut().insert("unit", unit_unwrapped.as_str());
+    }
     Ok(Some(field))
 }
 
