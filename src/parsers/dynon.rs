@@ -25,12 +25,17 @@ where
     debug!("Read header, constructing CSV reader");
     trace!("Schema: {schema}");
     trace!("Columns to parse: {:?}", &columns_to_parse);
-    parse_csv(
+    let raw_record_batches = parse_csv(
         &mut file_buf,
         schema.clone(),
         num_fields,
         columns_to_parse.clone(),
-    )
+    )?;
+    trace!(
+        "CSV parsed, {:?} sessions detected",
+        raw_record_batches.len()
+    );
+    Ok(raw_record_batches)
 }
 
 fn open_file<P>(file_path: P) -> std::io::Result<BufReader<File>>
@@ -83,91 +88,6 @@ fn parse_header(file_buf: &mut BufReader<File>) -> std::io::Result<(Schema, usiz
         }
     }
     Ok((schema_builder.finish(), num_fields, fields_to_parse))
-}
-
-fn parse_csv(
-    file_buf: &mut BufReader<File>,
-    schema: Arc<Schema>,
-    num_fields: usize,
-    fields_to_parse: Vec<usize>,
-) -> Result<Vec<RecordBatch>, Box<dyn std::error::Error>> {
-    let mut csv_decoder = get_csv_decoder(&schema, num_fields, fields_to_parse);
-    let num_commas = num_fields - 1;
-    let mut record_batches: Vec<RecordBatch> = Vec::new();
-
-    let mut pending_records: Vec<RecordBatch> = Vec::new();
-
-    let mut prev_system_time: f32 = 0.0;
-    for (index, line_) in file_buf.lines().enumerate() {
-        let line = line_?;
-        if line.matches(',').count() != num_commas {
-            trace!("Skipping incomplete line at index {index}");
-            continue;
-        }
-
-        let system_time = line.split(',').next().unwrap().parse::<f32>()?;
-        if system_time < prev_system_time {
-            trace!(
-                "System time rollback found at line {index}, {prev_system_time} ⇒ {system_time}, flushing records"
-            );
-            flush_csv_decoder(&mut csv_decoder, &mut pending_records, &mut record_batches)?;
-            trace!("Flush complete, RecordBatch created.");
-        }
-        prev_system_time = system_time;
-
-        if csv_decoder.capacity() == 0 {
-            trace!("CSV decoder full, flushing");
-            pending_records.push(csv_decoder.flush()?.unwrap());
-        }
-
-        csv_decoder.decode(line.as_bytes())?;
-        csv_decoder.decode(b"\n")?;
-    }
-
-    flush_csv_decoder(&mut csv_decoder, &mut pending_records, &mut record_batches)?;
-    Ok(record_batches)
-}
-
-fn get_csv_decoder(
-    schema: &Arc<Schema>,
-    num_fields: usize,
-    fields_to_parse: Vec<usize>,
-) -> arrow::csv::reader::Decoder {
-    // The size of fields should match the size of the vector of fields to be parsed.
-    assert_eq!(schema.fields().len(), fields_to_parse.len());
-
-    // Allocate 16k rows of capacity.
-    const BUFFER_SIZE: usize = 16 * 1024;
-
-    // Construct a new schema that's padded to the maximum number of fields
-    let mut padded_fields: Vec<Field> = (0..num_fields)
-        .map(|i| Field::new(format!("_pad_{i}"), DataType::Null, true))
-        .collect();
-    for (i, f) in fields_to_parse.iter().zip(schema.fields().iter()) {
-        padded_fields[*i] = f.deref().clone();
-    }
-
-    let padded_schema = Arc::new(Schema::new(padded_fields));
-    ReaderBuilder::new(padded_schema)
-        .with_header(false)
-        .with_batch_size(BUFFER_SIZE)
-        .with_projection(fields_to_parse)
-        .build_decoder()
-}
-
-fn flush_csv_decoder(
-    csv_decoder: &mut arrow::csv::reader::Decoder,
-    pending_records: &mut Vec<RecordBatch>,
-    record_batches: &mut Vec<RecordBatch>,
-) -> Result<(), ArrowError> {
-    trace!("Flushing CSV decoder");
-    pending_records.push(csv_decoder.flush()?.unwrap());
-    record_batches.push(concat_batches(
-        &pending_records[0].schema(),
-        &*pending_records,
-    )?);
-    pending_records.clear();
-    Ok(())
 }
 
 fn field_from_header(field_header: &str) -> Result<Option<Field>, String> {
@@ -411,4 +331,89 @@ fn infer_implicit_unit_for_field(field_name: &str) -> Option<Measurement> {
         .iter()
         .find(|(re, _)| re.is_match(field_name))
         .map(|(_, unit)| *unit)
+}
+
+fn parse_csv(
+    file_buf: &mut BufReader<File>,
+    schema: Arc<Schema>,
+    num_fields: usize,
+    fields_to_parse: Vec<usize>,
+) -> Result<Vec<RecordBatch>, Box<dyn std::error::Error>> {
+    let mut csv_decoder = get_csv_decoder(&schema, num_fields, fields_to_parse);
+    let num_commas = num_fields - 1;
+    let mut record_batches: Vec<RecordBatch> = Vec::new();
+
+    let mut pending_records: Vec<RecordBatch> = Vec::new();
+
+    let mut prev_system_time: f32 = 0.0;
+    for (index, line_) in file_buf.lines().enumerate() {
+        let line = line_?;
+        if line.matches(',').count() != num_commas {
+            trace!("Skipping incomplete line at index {index}");
+            continue;
+        }
+
+        let system_time = line.split(',').next().unwrap().parse::<f32>()?;
+        if system_time < prev_system_time {
+            trace!(
+                "System time rollback found at line {index}, {prev_system_time} ⇒ {system_time}, flushing records"
+            );
+            flush_csv_decoder(&mut csv_decoder, &mut pending_records, &mut record_batches)?;
+            trace!("Flush complete, RecordBatch created");
+        }
+        prev_system_time = system_time;
+
+        if csv_decoder.capacity() == 0 {
+            trace!("CSV decoder full, flushing");
+            pending_records.push(csv_decoder.flush()?.unwrap());
+        }
+
+        csv_decoder.decode(line.as_bytes())?;
+        csv_decoder.decode(b"\n")?;
+    }
+
+    flush_csv_decoder(&mut csv_decoder, &mut pending_records, &mut record_batches)?;
+    Ok(record_batches)
+}
+
+fn get_csv_decoder(
+    schema: &Arc<Schema>,
+    num_fields: usize,
+    fields_to_parse: Vec<usize>,
+) -> arrow::csv::reader::Decoder {
+    // The size of fields should match the size of the vector of fields to be parsed.
+    assert_eq!(schema.fields().len(), fields_to_parse.len());
+
+    // Allocate 16k rows of capacity.
+    const BUFFER_SIZE: usize = 16 * 1024;
+
+    // Construct a new schema that's padded to the maximum number of fields
+    let mut padded_fields: Vec<Field> = (0..num_fields)
+        .map(|i| Field::new(format!("_pad_{i}"), DataType::Null, true))
+        .collect();
+    for (i, f) in fields_to_parse.iter().zip(schema.fields().iter()) {
+        padded_fields[*i] = f.deref().clone();
+    }
+
+    let padded_schema = Arc::new(Schema::new(padded_fields));
+    ReaderBuilder::new(padded_schema)
+        .with_header(false)
+        .with_batch_size(BUFFER_SIZE)
+        .with_projection(fields_to_parse)
+        .build_decoder()
+}
+
+fn flush_csv_decoder(
+    csv_decoder: &mut arrow::csv::reader::Decoder,
+    pending_records: &mut Vec<RecordBatch>,
+    record_batches: &mut Vec<RecordBatch>,
+) -> Result<(), ArrowError> {
+    trace!("Flushing CSV decoder");
+    pending_records.push(csv_decoder.flush()?.unwrap());
+    record_batches.push(concat_batches(
+        &pending_records[0].schema(),
+        &*pending_records,
+    )?);
+    pending_records.clear();
+    Ok(())
 }
