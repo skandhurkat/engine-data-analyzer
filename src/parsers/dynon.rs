@@ -212,7 +212,10 @@ fn get_datatype_for_field(field_name: &str) -> Result<Option<DataType>, DynonPar
     static COLUMN_DATATYPES: LazyLock<HashMap<&str, DataType>> = LazyLock::new(|| {
         HashMap::from([
             ("Session Time", DOUBLE_DECIMAL_TYPE),
-            ("GPS Date & Time", DataType::Date64),
+            (
+                "GPS Date & Time",
+                DataType::Timestamp(arrow::datatypes::TimeUnit::Second, Some("UTC".into())),
+            ),
             ("Latitude", LAT_LONG_TYPE),
             ("Longitude", LAT_LONG_TYPE),
             ("GPS Altitude", DataType::Int32),
