@@ -71,13 +71,12 @@ fn parse_header(file_buf: &mut BufReader<File>) -> std::io::Result<(Schema, usiz
         }
         let field_ = field_from_header(f);
         match field_ {
-            Ok(field) => {
-                if let Some(field_unwrapped) = field {
-                    schema_builder.push(field_unwrapped);
-                    fields_to_parse.push(i);
-                } else {
-                    trace!("Skipping field {f}");
-                }
+            Ok(Some(field)) => {
+                schema_builder.push(field);
+                fields_to_parse.push(i);
+            }
+            Ok(None) => {
+                trace!("Skipping field {f}");
             }
             Err(e) => {
                 error!("{e}");
