@@ -250,10 +250,8 @@ fn classify_column(field_name: &str) -> ColumnKind {
         "Latitude" | "Longitude" => Some(LAT_LONG_TYPE),
         "GPS Altitude" | "Pressure Altitude" => Some(DataType::Int32),
         "Ground Speed" | "Indicated Airspeed" | "True Airspeed" | "Turn Rate"
-        | "Vertical Speed" => Some(SPEED_TYPE),
-        "Ground Track" | "Magnetic Heading" | "Mag Var" | "Pitch" | "Roll" => {
-            Some(COMPASS_HEADING_TYPE)
-        }
+        | "Vertical Speed" => Some(RATE_TYPE),
+        "Ground Track" | "Magnetic Heading" | "Mag Var" | "Pitch" | "Roll" => Some(ANGLE_TYPE),
         "Vertical Accel" | "Manifold Pressure" | "Fuel Pressure" | "Fuel Remaining" | "Amps"
         | "Hobbs Time" | "Tach Time" => Some(SINGLE_DECIMAL_TYPE),
         "AP Engaged" | "AP Roll Mode" => Some(DataType::UInt8),
