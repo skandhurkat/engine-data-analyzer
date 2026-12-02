@@ -1,7 +1,8 @@
 #[macro_use]
 extern crate uom;
 
-use clap::{ArgAction, Parser};
+use clap::Parser;
+use std::path::PathBuf;
 
 pub mod parsers;
 pub mod schema;
@@ -12,32 +13,20 @@ use parsers::dynon::*;
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
 struct Arguments {
-    #[arg()]
-    input_file_path: String,
-    #[arg(short, long, default_value_t = 0, action = ArgAction::Count)]
-    verbosity: u8,
+    input_file_path: PathBuf,
+    #[command(flatten)]
+    verbosity: clap_verbosity_flag::Verbosity,
 }
 
 fn main() {
     let args: Arguments = Arguments::parse();
     let file_path = &args.input_file_path;
-    let log_level = if args.verbosity >= 5 {
-        spdlog::Level::Trace
-    } else if args.verbosity == 4 {
-        spdlog::Level::Debug
-    } else if args.verbosity == 3 {
-        spdlog::Level::Info
-    } else if args.verbosity == 2 {
-        spdlog::Level::Warn
-    } else if args.verbosity == 1 {
-        spdlog::Level::Error
-    } else {
-        spdlog::Level::Critical
-    };
 
-    spdlog::default_logger().set_level_filter(spdlog::LevelFilter::MoreSevereEqual(log_level));
+    env_logger::Builder::new()
+        .filter_level(args.verbosity.log_level_filter())
+        .init();
 
-    println!("Reading {file_path}");
+    println!("Reading {}", file_path.display());
 
     let res = try_parse_dynon(file_path);
     match res {
