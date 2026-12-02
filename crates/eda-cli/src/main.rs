@@ -1,5 +1,5 @@
 use clap::Parser;
-use eda_core::try_parse;
+use eda_core::parsers::try_parse;
 use std::path::PathBuf;
 use std::process::ExitCode;
 

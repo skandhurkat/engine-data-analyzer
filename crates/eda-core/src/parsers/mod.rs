@@ -1,6 +1,7 @@
-pub mod dynon;
+mod dynon;
 
-use dynon::{DynonParserError, try_parse_dynon};
+pub use dynon::DynonParserError;
+use dynon::try_parse_dynon;
 
 use arrow::record_batch::RecordBatch;
 use log::trace;
