@@ -364,8 +364,10 @@ fn parse_csv(
             pending_records.push(csv_decoder.flush()?.unwrap());
         }
 
-        csv_decoder.decode(line.as_bytes())?;
-        csv_decoder.decode(b"\n")?;
+        let consumed = csv_decoder.decode(line.as_bytes())?;
+        debug_assert_eq!(consumed, line.len());
+        let consumed = csv_decoder.decode(b"\n")?;
+        debug_assert_eq!(consumed, 1);
     }
 
     flush_csv_decoder(&mut csv_decoder, &mut pending_records, &mut record_batches)?;
