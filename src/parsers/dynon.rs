@@ -2,16 +2,15 @@ use crate::schema::*;
 use crate::units::*;
 use arrow::compute::concat_batches;
 use arrow::csv::ReaderBuilder;
-use arrow::datatypes::{DataType, Field, Schema, SchemaBuilder};
+use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaBuilder, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use log::{debug, error, trace, warn};
 use regex::{Regex, RegexSet};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
-use std::ops::Deref;
 use std::path::Path;
-use std::sync::{Arc, LazyLock};
+use std::sync::LazyLock;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -48,17 +47,12 @@ where
 {
     let mut file_buf = open_file(&file_path)?;
     debug!("Reading header from {:?}", file_path);
-    let (schema_, num_fields, columns_to_parse) = parse_header(&mut file_buf)?;
-    let schema = Arc::new(schema_);
+    let (schema, num_fields, columns_to_parse) = parse_header(&mut file_buf)?;
+    let schema: SchemaRef = schema.into();
     debug!("Read header, constructing CSV reader");
     trace!("Schema: {schema}, metadata: {:?}", schema.metadata());
     trace!("Columns to parse: {:?}", &columns_to_parse);
-    let record_batches = parse_csv(
-        &mut file_buf,
-        schema.clone(),
-        num_fields,
-        columns_to_parse.clone(),
-    )?;
+    let record_batches = parse_csv(&mut file_buf, &schema, num_fields, columns_to_parse)?;
     trace!("CSV parsed, {:?} sessions detected", record_batches.len());
     Ok(record_batches)
 }
@@ -365,11 +359,11 @@ fn infer_implicit_unit_for_field(field_name: &str) -> Option<Measurement> {
 
 fn parse_csv(
     file_buf: &mut BufReader<File>,
-    schema: Arc<Schema>,
+    schema: &SchemaRef,
     num_fields: usize,
     fields_to_parse: Vec<usize>,
 ) -> Result<Vec<RecordBatch>, DynonParseError> {
-    let mut csv_decoder = get_csv_decoder(&schema, num_fields, fields_to_parse);
+    let mut csv_decoder = get_csv_decoder(schema, num_fields, fields_to_parse);
     let num_commas = num_fields - 1;
     let mut record_batches: Vec<RecordBatch> = Vec::new();
 
@@ -417,7 +411,7 @@ fn parse_csv(
 }
 
 fn get_csv_decoder(
-    schema: &Arc<Schema>,
+    schema: &SchemaRef,
     num_fields: usize,
     fields_to_parse: Vec<usize>,
 ) -> arrow::csv::reader::Decoder {
@@ -428,14 +422,14 @@ fn get_csv_decoder(
     const BUFFER_SIZE: usize = 16 * 1024;
 
     // Construct a new schema that's padded to the maximum number of fields
-    let mut padded_fields: Vec<Field> = (0..num_fields)
-        .map(|i| Field::new(format!("_pad_{i}"), DataType::Null, true))
+    let mut padded_fields: Vec<FieldRef> = (0..num_fields)
+        .map(|i| Field::new(format!("_pad_{i}"), DataType::Null, true).into())
         .collect();
     for (i, f) in fields_to_parse.iter().zip(schema.fields().iter()) {
-        padded_fields[*i] = f.deref().clone();
+        padded_fields[*i] = f.clone();
     }
 
-    let padded_schema = Arc::new(Schema::new(padded_fields));
+    let padded_schema: SchemaRef = Schema::new(padded_fields).into();
     ReaderBuilder::new(padded_schema)
         .with_header(false)
         .with_batch_size(BUFFER_SIZE)
