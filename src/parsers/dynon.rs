@@ -343,7 +343,7 @@ fn parse_csv(
 
     let mut pending_records: Vec<RecordBatch> = Vec::new();
 
-    let mut prev_system_time: f32 = 0.0;
+    let mut prev_session_time: f32 = 0.0;
     for (index, line_) in file_buf.lines().enumerate().map(|(i, l)| (i + 2, l)) {
         let line = line_?;
         if line.matches(',').count() != num_commas {
@@ -351,7 +351,7 @@ fn parse_csv(
             continue;
         }
 
-        let system_time = line
+        let session_time = line
             .split(',')
             .next()
             .unwrap()
@@ -360,14 +360,14 @@ fn parse_csv(
                 line: index,
                 source,
             })?;
-        if system_time < prev_system_time {
+        if session_time < prev_session_time {
             trace!(
-                "System time rollback found at line {index}, {prev_system_time} ⇒ {system_time}, flushing records"
+                "System time rollback found at line {index}, {prev_session_time} ⇒ {session_time}, flushing records"
             );
             flush_csv_decoder(&mut csv_decoder, &mut pending_records, &mut record_batches)?;
             trace!("Flush complete, RecordBatch created");
         }
-        prev_system_time = system_time;
+        prev_session_time = session_time;
 
         if csv_decoder.capacity() == 0 {
             trace!("CSV decoder full, flushing");
