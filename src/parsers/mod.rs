@@ -55,7 +55,7 @@ pub fn try_parse(file_path: impl AsRef<Path>) -> Result<Vec<RecordBatch>, Parser
 fn try_parse_csv<R: BufRead + Seek>(mut reader: R) -> Result<Vec<RecordBatch>, ParserError> {
     match try_parse_dynon(&mut reader) {
         Ok(batches) => return Ok(batches),
-        Err(err @ DynonParserError::NotDynon { found: _ }) => {
+        Err(err @ DynonParserError::NotDynon { .. }) => {
             trace!("{err}; trying next parser");
         }
         Err(err) => return Err(err.into()),

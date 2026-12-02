@@ -22,12 +22,6 @@ pub enum DynonParserError {
     #[error("Could not read header from file")]
     NoHeader,
 
-    #[error("Could not parse column {0:?}")]
-    CannotParseColumn(String),
-
-    #[error("unrecognized unit {unit:?}")]
-    UnknownUnit { unit: String },
-
     #[error("bad session time on line {line}")]
     BadSessionTime {
         line: usize,
@@ -39,16 +33,14 @@ pub enum DynonParserError {
     Arrow(#[from] arrow::error::ArrowError),
 }
 
-pub fn try_parse_dynon(
-    mut reader: &mut impl BufRead,
-) -> Result<Vec<RecordBatch>, DynonParserError> {
+pub fn try_parse_dynon(reader: &mut impl BufRead) -> Result<Vec<RecordBatch>, DynonParserError> {
     trace!("Reading header");
-    let (schema, num_fields, columns_to_parse) = parse_header(&mut reader)?;
+    let (schema, num_fields, columns_to_parse) = parse_header(reader)?;
     let schema: SchemaRef = schema.into();
     trace!("Read header, constructing CSV reader");
     trace!("Schema: {schema}, metadata: {:?}", schema.metadata());
     trace!("Columns to parse: {:?}", columns_to_parse);
-    let record_batches = parse_csv(&mut reader, &schema, num_fields, columns_to_parse)?;
+    let record_batches = parse_csv(reader, &schema, num_fields, columns_to_parse)?;
     info!(
         "Dynon file parsed, {} sessions detected",
         record_batches.len()
@@ -92,7 +84,7 @@ fn parse_header(
         if f.is_empty() {
             continue;
         }
-        let field = match field_from_header(f)? {
+        let field = match field_from_header(f) {
             FieldKind::Parsed(f) => f,
             FieldKind::UnknownUnit(f) => {
                 warn!(
@@ -129,19 +121,15 @@ enum UnitKind {
     UnknownUnit,
 }
 
-fn field_from_header(field_header: &str) -> Result<FieldKind, DynonParserError> {
+fn field_from_header(field_header: &str) -> FieldKind {
     trace!("Parsing {field_header}");
-    let Some((field_name, unit_str)) = split_name_and_unit_for_field(field_header) else {
-        return Err(DynonParserError::CannotParseColumn(
-            field_header.to_string(),
-        ));
-    };
-    let data_type = match get_datatype_for_field(field_name) {
+    let (field_name, unit_str) = split_name_and_unit(field_header);
+    let data_type = match classify_column(field_name) {
         ColumnKind::Unknown => {
             error!("Unknown column {field_name}");
-            return Ok(FieldKind::Unknown);
+            return FieldKind::Unknown;
         }
-        ColumnKind::Skipped => return Ok(FieldKind::Skipped),
+        ColumnKind::Skipped => return FieldKind::Skipped,
         ColumnKind::Parsed(data_type) => data_type,
     };
     let mut field = Field::new(field_name, data_type, field_name != "Session Time");
@@ -151,7 +139,7 @@ fn field_from_header(field_header: &str) -> Result<FieldKind, DynonParserError> 
             UnitKind::NoUnit => None,
             UnitKind::UnknownUnit => {
                 field.metadata_mut().insert("unit_raw", unit_str);
-                return Ok(FieldKind::UnknownUnit(field));
+                return FieldKind::UnknownUnit(field);
             }
         },
         None => infer_implicit_unit_for_field(field_name),
@@ -159,17 +147,14 @@ fn field_from_header(field_header: &str) -> Result<FieldKind, DynonParserError> 
     if let Some(unit) = unit {
         field.metadata_mut().insert("unit", unit.as_str());
     }
-    Ok(FieldKind::Parsed(field))
+    FieldKind::Parsed(field)
 }
 
-fn split_name_and_unit_for_field(field: &str) -> Option<(&str, Option<&str>)> {
-    static SPLIT_REGEX: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^(.*?)\s*(?:\((.*?)\))?$").unwrap());
-    let captures = SPLIT_REGEX.captures(field).unwrap();
-    assert!(captures.len() <= 3, "Assertion {} <= 3", captures.len());
-    let field_name: &str = captures.get(1)?.as_str();
-    let unit: Option<&str> = captures.get(2).map(|m| m.as_str());
-    Some((field_name, unit))
+fn split_name_and_unit(field: &str) -> (&str, Option<&str>) {
+    match field.strip_suffix(')').and_then(|s| s.rsplit_once('(')) {
+        Some((name, unit)) => (name.trim_end(), Some(unit)),
+        None => (field, None),
+    }
 }
 
 fn parse_unit_str(unit_str: &str) -> UnitKind {
@@ -198,7 +183,7 @@ fn parse_unit_str(unit_str: &str) -> UnitKind {
     }
 }
 
-fn get_datatype_for_field(field_name: &str) -> ColumnKind {
+fn classify_column(field_name: &str) -> ColumnKind {
     static SKIP_REGEXES: LazyLock<RegexSet> = LazyLock::new(|| {
         RegexSet::new(vec![
             r"^CDI.+$",
@@ -344,8 +329,8 @@ fn parse_csv(
     let mut pending_records: Vec<RecordBatch> = Vec::new();
 
     let mut prev_session_time: f32 = 0.0;
-    for (index, line_) in file_buf.lines().enumerate().map(|(i, l)| (i + 2, l)) {
-        let line = line_?;
+    for (index, line) in file_buf.lines().enumerate().map(|(i, l)| (i + 2, l)) {
+        let line = line?;
         if line.matches(',').count() != num_commas {
             trace!("Skipping incomplete line at index {index}");
             continue;
@@ -417,13 +402,13 @@ fn flush_csv_decoder(
     record_batches: &mut Vec<RecordBatch>,
 ) -> Result<(), DynonParserError> {
     trace!("Flushing CSV decoder");
-    if let Some(opt_record) = csv_decoder.flush()? {
-        pending_records.push(opt_record);
+    if let Some(record) = csv_decoder.flush()? {
+        pending_records.push(record);
     }
     if !pending_records.is_empty() {
         record_batches.push(concat_batches(
             &pending_records[0].schema(),
-            &*pending_records,
+            pending_records.iter(),
         )?);
         pending_records.clear();
     } else {
