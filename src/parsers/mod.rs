@@ -6,7 +6,7 @@ use arrow::record_batch::RecordBatch;
 use log::trace;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Seek};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -21,6 +21,12 @@ pub enum ParserError {
     CannotParse,
     #[error(transparent)]
     Io(#[from] std::io::Error),
+    #[error("Failed to open file {path}: {source}")]
+    OpenError {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 pub fn try_parse(file_path: impl AsRef<Path>) -> Result<Vec<RecordBatch>, ParserError> {
@@ -34,7 +40,12 @@ pub fn try_parse(file_path: impl AsRef<Path>) -> Result<Vec<RecordBatch>, Parser
     match ext.as_str() {
         "csv" => {
             trace!("Trying to parse CSV file {:?}", path);
-            try_parse_csv(BufReader::new(File::open(path)?))
+            try_parse_csv(BufReader::new(File::open(path).map_err(|err| {
+                ParserError::OpenError {
+                    path: path.to_path_buf(),
+                    source: err,
+                }
+            })?))
         }
         "jpi" => todo!("JPI parser"),
         other => Err(ParserError::UnrecognizedExtension(other.to_owned())),
