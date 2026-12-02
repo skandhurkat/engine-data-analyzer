@@ -342,7 +342,7 @@ fn parse_csv(
     let mut pending_records: Vec<RecordBatch> = Vec::new();
 
     let mut prev_system_time: f32 = 0.0;
-    for (index, line_) in file_buf.lines().enumerate() {
+    for (index, line_) in file_buf.lines().enumerate().map(|(i, l)| (i + 2, l)) {
         let line = line_?;
         if line.matches(',').count() != num_commas {
             trace!("Skipping incomplete line at index {index}");
