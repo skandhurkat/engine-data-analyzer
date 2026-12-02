@@ -15,7 +15,7 @@ use parsers::*;
 struct Arguments {
     input_file_path: PathBuf,
     #[command(flatten)]
-    verbosity: clap_verbosity_flag::Verbosity,
+    verbosity: clap_verbosity_flag::Verbosity<clap_verbosity_flag::WarnLevel>,
 }
 
 fn main() {
