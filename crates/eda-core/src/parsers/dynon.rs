@@ -4,7 +4,7 @@ use arrow::compute::concat_batches;
 use arrow::csv::ReaderBuilder;
 use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaBuilder, SchemaRef};
 use arrow::record_batch::RecordBatch;
-use log::{error, info, trace, warn};
+use log::{info, trace, warn};
 use regex::{Regex, RegexSet};
 use std::collections::HashMap;
 use std::io::BufRead;
@@ -78,7 +78,7 @@ fn parse_header(
     for (i, f) in fields.enumerate() {
         if i == 0 && f != "Session Time" {
             return Err(DynonParserError::NotDynon {
-                found: f.to_string(),
+                found: f.chars().take(40).collect(),
             });
         }
         if f.is_empty() {
@@ -125,10 +125,7 @@ fn field_from_header(field_header: &str) -> FieldKind {
     trace!("Parsing {field_header}");
     let (field_name, unit_str) = split_name_and_unit(field_header);
     let data_type = match classify_column(field_name) {
-        ColumnKind::Unknown => {
-            error!("Unknown column {field_name}");
-            return FieldKind::Unknown;
-        }
+        ColumnKind::Unknown => return FieldKind::Unknown,
         ColumnKind::Skipped => return FieldKind::Skipped,
         ColumnKind::Parsed(data_type) => data_type,
     };
@@ -327,10 +324,12 @@ fn parse_csv(
     let mut pending_records: Vec<RecordBatch> = Vec::new();
 
     let mut prev_session_time: f32 = 0.0;
+    let mut skipped_lines: usize = 0;
     for (index, line) in file_buf.lines().enumerate().map(|(i, l)| (i + 2, l)) {
         let line = line?;
         if line.matches(',').count() != num_commas {
-            trace!("Skipping incomplete line at index {index}");
+            trace!("Skipping incomplete line {index}");
+            skipped_lines = skipped_lines + 1;
             continue;
         }
 
@@ -345,7 +344,7 @@ fn parse_csv(
             })?;
         if session_time < prev_session_time {
             trace!(
-                "System time rollback found at line {index}, {prev_session_time} ⇒ {session_time}, flushing records"
+                "Session time rollback found at line {index}, {prev_session_time} ⇒ {session_time}, flushing records"
             );
             flush_csv_decoder(&mut csv_decoder, &mut pending_records, &mut record_batches)?;
             trace!("Flush complete, RecordBatch created");
@@ -364,6 +363,12 @@ fn parse_csv(
     }
 
     flush_csv_decoder(&mut csv_decoder, &mut pending_records, &mut record_batches)?;
+    if skipped_lines > record_batches.len() {
+        warn!(
+            "Skipped {skipped_lines} incomplete lines, found only {} sessions",
+            record_batches.len()
+        );
+    }
     Ok(record_batches)
 }
 
