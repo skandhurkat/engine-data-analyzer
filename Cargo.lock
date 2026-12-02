@@ -459,7 +459,6 @@ dependencies = [
  "clap-verbosity-flag",
  "eda-core",
  "env_logger",
- "log",
 ]
 
 [[package]]
