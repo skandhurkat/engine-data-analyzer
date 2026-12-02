@@ -5,7 +5,7 @@ use arrow::csv::ReaderBuilder;
 use arrow::datatypes::{DataType, Field, Schema, SchemaBuilder};
 use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use spdlog::prelude::{debug, error, trace, warn};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -214,21 +214,24 @@ fn get_datatype_for_field(field_name: &str) -> Result<Option<DataType>, String> 
     static COLUMN_DATATYPE_REGEXES: LazyLock<Vec<(Regex, DataType)>> = LazyLock::new(|| {
         vec![
             (
-                Regex::new(r"AP (Roll|Pitch|Yaw) (Force|Position)").unwrap(),
+                Regex::new(r"^AP (Roll|Pitch|Yaw) (Force|Position)$").unwrap(),
                 DataType::Int16,
             ),
             (
-                Regex::new(r"AP (Roll|Pitch|Yaw) Slip").unwrap(),
+                Regex::new(r"^AP (Roll|Pitch|Yaw) Slip$").unwrap(),
                 DataType::UInt8,
             ),
-            (Regex::new(r"RPM [LR]").unwrap(), DataType::UInt16),
+            (Regex::new(r"^RPM [LR]$").unwrap(), DataType::UInt16),
             (
-                Regex::new(r"(Total )?Fuel Flow( \d+)?").unwrap(),
+                Regex::new(r"(Total )?Fuel Flow( \d+)?$").unwrap(),
                 SINGLE_DECIMAL_TYPE,
             ),
-            (Regex::new(r"Fuel Level [LR]").unwrap(), SINGLE_DECIMAL_TYPE),
-            (Regex::new(r"Volts \d+").unwrap(), SINGLE_DECIMAL_TYPE),
-            (Regex::new(r"(CHT|EGT) \d+").unwrap(), DataType::Int16),
+            (
+                Regex::new(r"^Fuel Level [LR]$").unwrap(),
+                SINGLE_DECIMAL_TYPE,
+            ),
+            (Regex::new(r"^Volts \d+$").unwrap(), SINGLE_DECIMAL_TYPE),
+            (Regex::new(r"^(CHT|EGT) \d+$").unwrap(), DataType::Int16),
         ]
     });
 
@@ -262,20 +265,19 @@ fn get_datatype_for_field(field_name: &str) -> Result<Option<DataType>, String> 
         ])
     });
 
-    static SKIP_REGEXES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
-        vec![
-            Regex::new(r"CDI.+").unwrap(),
-            Regex::new(r"Transponder.+").unwrap(),
-            Regex::new(r"Thermocouple.+").unwrap(),
-            Regex::new(r"GP Input.+").unwrap(),
-            Regex::new(r"(LEFT|RIGHT) LEVEL").unwrap(),
-            Regex::new(r"OIL (PRESSURE|TEMPERATURE)").unwrap(),
-        ]
+    static SKIP_REGEXES: LazyLock<RegexSet> = LazyLock::new(|| {
+        RegexSet::new(vec![
+            r"^CDI.+$",
+            r"^Transponder.+$",
+            r"^Thermocouple.+$",
+            r"^GP Input.+$",
+            r"^(LEFT|RIGHT) LEVEL$",
+            r"^OIL (PRESSURE|TEMPERATURE)$",
+        ])
+        .unwrap()
     });
 
-    if SKIP_PARSE_COLUMNS.contains(field_name)
-        || SKIP_REGEXES.iter().any(|re| re.is_match(field_name))
-    {
+    if SKIP_PARSE_COLUMNS.contains(field_name) || SKIP_REGEXES.is_match(field_name) {
         return Ok(None);
     }
     if let Some(data_type) = COLUMN_DATATYPES.get(field_name).or_else(|| {
