@@ -6,7 +6,7 @@ use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaBuilder, SchemaR
 use arrow::record_batch::RecordBatch;
 use log::{error, info, trace, warn};
 use regex::{Regex, RegexSet};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::BufRead;
 use std::sync::LazyLock;
 use thiserror::Error;
@@ -56,6 +56,13 @@ pub fn try_parse_dynon(
     Ok(record_batches)
 }
 
+enum FieldKind {
+    Parsed(Field),
+    Skipped,
+    Unknown,
+    UnknownUnit(Field),
+}
+
 fn parse_header(
     file_buf: &mut impl BufRead,
 ) -> Result<(Schema, usize, Vec<usize>), DynonParserError> {
@@ -85,20 +92,27 @@ fn parse_header(
         if f.is_empty() {
             continue;
         }
-        let field_ = field_from_header(f);
-        match field_ {
-            Ok(Some(field)) => {
-                schema_builder.push(field);
-                fields_to_parse.push(i);
+        let field = match field_from_header(f)? {
+            FieldKind::Parsed(f) => f,
+            FieldKind::UnknownUnit(f) => {
+                warn!(
+                    "Could not parse unit {:?} for {}",
+                    f.metadata().get("unit_raw"),
+                    f.name()
+                );
+                f
             }
-            Ok(None) => {
-                trace!("Skipping field {f}");
-            }
-            Err(e) => {
-                error!("{e}");
+            FieldKind::Skipped => {
+                trace!("Skipping {f}");
                 continue;
             }
-        }
+            FieldKind::Unknown => {
+                warn!("Unknown field {f}, skipping");
+                continue;
+            }
+        };
+        schema_builder.push(field);
+        fields_to_parse.push(i);
     }
     Ok((schema_builder.finish(), num_fields, fields_to_parse))
 }
@@ -109,7 +123,13 @@ enum ColumnKind {
     Unknown,
 }
 
-fn field_from_header(field_header: &str) -> Result<Option<Field>, DynonParserError> {
+enum UnitKind {
+    Unit(Measurement),
+    NoUnit,
+    UnknownUnit,
+}
+
+fn field_from_header(field_header: &str) -> Result<FieldKind, DynonParserError> {
     trace!("Parsing {field_header}");
     let Some((field_name, unit_str)) = split_name_and_unit_for_field(field_header) else {
         return Err(DynonParserError::CannotParseColumn(
@@ -119,20 +139,27 @@ fn field_from_header(field_header: &str) -> Result<Option<Field>, DynonParserErr
     let data_type = match get_datatype_for_field(field_name) {
         ColumnKind::Unknown => {
             error!("Unknown column {field_name}");
-            return Ok(None);
+            return Ok(FieldKind::Unknown);
         }
-        ColumnKind::Skipped => return Ok(None),
+        ColumnKind::Skipped => return Ok(FieldKind::Skipped),
         ColumnKind::Parsed(data_type) => data_type,
     };
     let mut field = Field::new(field_name, data_type, field_name != "Session Time");
     let unit: Option<Measurement> = match unit_str {
-        Some(unit_str) => parse_unit_str(unit_str)?,
+        Some(unit_str) => match parse_unit_str(unit_str) {
+            UnitKind::Unit(unit) => Some(unit),
+            UnitKind::NoUnit => None,
+            UnitKind::UnknownUnit => {
+                field.metadata_mut().insert("unit_raw", unit_str);
+                return Ok(FieldKind::UnknownUnit(field));
+            }
+        },
         None => infer_implicit_unit_for_field(field_name),
     };
     if let Some(unit) = unit {
         field.metadata_mut().insert("unit", unit.as_str());
     }
-    Ok(Some(field))
+    Ok(FieldKind::Parsed(field))
 }
 
 fn split_name_and_unit_for_field(field: &str) -> Option<(&str, Option<&str>)> {
@@ -145,64 +172,29 @@ fn split_name_and_unit_for_field(field: &str) -> Option<(&str, Option<&str>)> {
     Some((field_name, unit))
 }
 
-fn parse_unit_str(unit_str: &str) -> Result<Option<Measurement>, DynonParserError> {
-    static UNIT_PARSER_MAP: LazyLock<HashMap<&str, Measurement>> = LazyLock::new(|| {
-        HashMap::from([
-            ("deg", Measurement::Angle(AngleUnit::Degree)),
-            ("feet", Measurement::Length(LengthUnit::Foot)),
-            ("ft", Measurement::Length(LengthUnit::Foot)),
-            ("NM", Measurement::Length(LengthUnit::NauticalMile)),
-            ("knots", Measurement::Velocity(VelocityUnit::Knot)),
-            ("ft/min", Measurement::Velocity(VelocityUnit::FootPerMinute)),
-            (
-                "deg/s",
-                Measurement::AngularVelocity(AngularVelocityUnit::DegreePerSecond),
-            ),
-            (
-                "g",
-                Measurement::Acceleration(AccelerationUnit::StandardGravity),
-            ),
-            ("%", Measurement::Ratio(RatioUnit::Percent)),
-            (
-                "deg C",
-                Measurement::Temperature(TemperatureUnit::DegreeCelsius),
-            ),
-            (
-                "deg F",
-                Measurement::Temperature(TemperatureUnit::DegreeFahrenheit),
-            ),
-            ("inHg", Measurement::Pressure(PressureUnit::InchOfMercury)),
-            (
-                "PSI",
-                Measurement::Pressure(PressureUnit::PoundForcePerSquareInch),
-            ),
-            (
-                "gal/hr",
-                Measurement::VolumeRate(VolumeRateUnit::GallonPerHour),
-            ),
-            ("gal", Measurement::Volume(VolumeUnit::Gallon)),
-            (
-                "Sensor V",
-                Measurement::ElectricPotential(ElectricPotentialUnit::Volt),
-            ),
-            (
-                "V",
-                Measurement::ElectricPotential(ElectricPotentialUnit::Volt),
-            ),
-        ])
-    });
-
-    static NON_UNIT_SET: LazyLock<HashSet<&str>> =
-        LazyLock::new(|| HashSet::from(["steps", "octal", "bool"]));
-
-    if let Some(&unit) = UNIT_PARSER_MAP.get(unit_str) {
-        Ok(Some(unit))
-    } else if NON_UNIT_SET.contains(unit_str) {
-        Ok(None)
-    } else {
-        Err(DynonParserError::UnknownUnit {
-            unit: unit_str.to_string(),
-        })
+fn parse_unit_str(unit_str: &str) -> UnitKind {
+    match unit_str {
+        "deg" => UnitKind::Unit(Measurement::Angle(AngleUnit::Degree)),
+        "feet" => UnitKind::Unit(Measurement::Length(LengthUnit::Foot)),
+        "ft" => UnitKind::Unit(Measurement::Length(LengthUnit::Foot)),
+        "NM" => UnitKind::Unit(Measurement::Length(LengthUnit::NauticalMile)),
+        "knots" => UnitKind::Unit(Measurement::Velocity(VelocityUnit::Knot)),
+        "ft/min" => UnitKind::Unit(Measurement::Velocity(VelocityUnit::FootPerMinute)),
+        "deg/s" => UnitKind::Unit(Measurement::AngularVelocity(
+            AngularVelocityUnit::DegreePerSecond,
+        )),
+        "g" => UnitKind::Unit(Measurement::Acceleration(AccelerationUnit::StandardGravity)),
+        "%" => UnitKind::Unit(Measurement::Ratio(RatioUnit::Percent)),
+        "deg C" => UnitKind::Unit(Measurement::Temperature(TemperatureUnit::DegreeCelsius)),
+        "deg F" => UnitKind::Unit(Measurement::Temperature(TemperatureUnit::DegreeFahrenheit)),
+        "inHg" => UnitKind::Unit(Measurement::Pressure(PressureUnit::InchOfMercury)),
+        "PSI" => UnitKind::Unit(Measurement::Pressure(PressureUnit::PoundForcePerSquareInch)),
+        "gal/hr" => UnitKind::Unit(Measurement::VolumeRate(VolumeRateUnit::GallonPerHour)),
+        "gal" => UnitKind::Unit(Measurement::Volume(VolumeUnit::Gallon)),
+        "Sensor V" => UnitKind::Unit(Measurement::ElectricPotential(ElectricPotentialUnit::Volt)),
+        "V" => UnitKind::Unit(Measurement::ElectricPotential(ElectricPotentialUnit::Volt)),
+        "steps" | "octal" | "bool" => UnitKind::NoUnit,
+        _ => UnitKind::UnknownUnit,
     }
 }
 
