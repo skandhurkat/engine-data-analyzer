@@ -4,12 +4,11 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-arrow = "60.0.0"
-clap = { version = "4.6.7", features = ["derive"] }
-regex = "1.13.1"
+arrow = "60"
+clap = { version = "4", features = ["derive"] }
+regex = "1"
 spdlog-rs = "0.5"
 uom = "0.38.0"
 
 [dev-dependencies]
-parameterized = "2.1.0"
 float-cmp = "0.10.0"
