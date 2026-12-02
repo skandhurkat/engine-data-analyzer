@@ -21,7 +21,7 @@ pub enum ParserError {
     CannotParse,
     #[error(transparent)]
     Io(#[from] std::io::Error),
-    #[error("Failed to open file {path}: {source}")]
+    #[error("Failed to open file {path}")]
     OpenError {
         path: PathBuf,
         #[source]
