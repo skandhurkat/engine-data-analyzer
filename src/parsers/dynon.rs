@@ -126,7 +126,7 @@ fn field_from_header(field_header: &str) -> Result<Option<Field>, DynonParseErro
     let Some(data_type) = get_datatype_for_field(field_name)? else {
         return Ok(None);
     };
-    let mut field = Field::new(field_name, data_type, true);
+    let mut field = Field::new(field_name, data_type, field_name != "Session Time");
     let unit: Option<Measurement> = match unit_str {
         Some(unit_str_) => parse_unit_str(unit_str_)?,
         None => infer_implicit_unit_for_field(field_name),
@@ -329,28 +329,25 @@ fn get_datatype_for_field(field_name: &str) -> Result<Option<DataType>, DynonPar
 
 fn infer_implicit_unit_for_field(field_name: &str) -> Option<Measurement> {
     static COLUMN_IMPLICIT_UNIT: LazyLock<HashMap<&str, Measurement>> = LazyLock::new(|| {
-        HashMap::from([
-            (
-                "Hobbs Time",
-                Measurement::Time(crate::units::TimeUnit::Hour),
-            ),
-            ("Tach Time", Measurement::Time(crate::units::TimeUnit::Hour)),
-            (
-                "Amps",
-                Measurement::ElectricCurrent(ElectricCurrentUnit::Ampere),
-            ),
-        ])
+        HashMap::from([(
+            "Amps",
+            Measurement::ElectricCurrent(ElectricCurrentUnit::Ampere),
+        )])
     });
 
     static COLUMN_IMPLICIT_UNIT_REGEXES: LazyLock<Vec<(Regex, Measurement)>> =
         LazyLock::new(|| {
             vec![
                 (
-                    Regex::new(r"RPM [LR]").unwrap(),
+                    Regex::new(r"^(Hobbs|Tach|Session) Time$").unwrap(),
+                    Measurement::Time(TimeUnit::Second),
+                ),
+                (
+                    Regex::new(r"^RPM [LR]$").unwrap(),
                     Measurement::AngularVelocity(AngularVelocityUnit::RevolutionPerMinute),
                 ),
                 (
-                    Regex::new(r"Volts \d+").unwrap(),
+                    Regex::new(r"^Volts \d+$").unwrap(),
                     Measurement::ElectricPotential(ElectricPotentialUnit::Volt),
                 ),
             ]
