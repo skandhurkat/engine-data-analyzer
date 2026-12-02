@@ -4,7 +4,7 @@ use arrow::compute::concat_batches;
 use arrow::csv::ReaderBuilder;
 use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaBuilder, SchemaRef};
 use arrow::record_batch::RecordBatch;
-use log::{debug, error, trace, warn};
+use log::{error, info, trace, warn};
 use regex::{Regex, RegexSet};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -24,8 +24,8 @@ pub enum DynonParseError {
     #[error("Could not read header from file")]
     NoHeader,
 
-    #[error("unknown column {0:?}")]
-    UnknownColumn(String),
+    #[error("Could not parse column {0:?}")]
+    CannotParseColumn(String),
 
     #[error("unrecognized unit {unit:?}")]
     UnknownUnit { unit: String },
@@ -45,15 +45,19 @@ pub fn try_parse_dynon<P>(file_path: P) -> Result<Vec<RecordBatch>, DynonParseEr
 where
     P: AsRef<Path> + std::fmt::Debug,
 {
+    info!("Trying to parse Dynon file {:?}", file_path);
     let mut file_buf = open_file(&file_path)?;
-    debug!("Reading header from {:?}", file_path);
+    trace!("Reading header from {:?}", file_path);
     let (schema, num_fields, columns_to_parse) = parse_header(&mut file_buf)?;
     let schema: SchemaRef = schema.into();
-    debug!("Read header, constructing CSV reader");
+    trace!("Read header, constructing CSV reader");
     trace!("Schema: {schema}, metadata: {:?}", schema.metadata());
-    trace!("Columns to parse: {:?}", &columns_to_parse);
+    trace!("Columns to parse: {:?}", columns_to_parse);
     let record_batches = parse_csv(&mut file_buf, &schema, num_fields, columns_to_parse)?;
-    trace!("CSV parsed, {:?} sessions detected", record_batches.len());
+    info!(
+        "Dynon file parsed, {} sessions detected",
+        record_batches.len()
+    );
     Ok(record_batches)
 }
 
@@ -112,21 +116,32 @@ fn parse_header(
     Ok((schema_builder.finish(), num_fields, fields_to_parse))
 }
 
+enum ColumnKind {
+    Parsed(DataType),
+    Skipped,
+    Unknown,
+}
+
 fn field_from_header(field_header: &str) -> Result<Option<Field>, DynonParseError> {
     trace!("Parsing {field_header}");
     let Some((field_name, unit_str)) = split_name_and_unit_for_field(field_header) else {
-        return Err(DynonParseError::UnknownColumn(field_header.to_string()));
+        return Err(DynonParseError::CannotParseColumn(field_header.to_string()));
     };
-    let Some(data_type) = get_datatype_for_field(field_name)? else {
-        return Ok(None);
+    let data_type = match get_datatype_for_field(field_name) {
+        ColumnKind::Unknown => {
+            error!("Unknown column {field_name}");
+            return Ok(None);
+        }
+        ColumnKind::Skipped => return Ok(None),
+        ColumnKind::Parsed(data_type) => data_type,
     };
     let mut field = Field::new(field_name, data_type, field_name != "Session Time");
     let unit: Option<Measurement> = match unit_str {
-        Some(unit_str_) => parse_unit_str(unit_str_)?,
+        Some(unit_str) => parse_unit_str(unit_str)?,
         None => infer_implicit_unit_for_field(field_name),
     };
-    if let Some(unit_unwrapped) = unit {
-        field.metadata_mut().insert("unit", unit_unwrapped.as_str());
+    if let Some(unit) = unit {
+        field.metadata_mut().insert("unit", unit.as_str());
     }
     Ok(Some(field))
 }
@@ -202,42 +217,17 @@ fn parse_unit_str(unit_str: &str) -> Result<Option<Measurement>, DynonParseError
     }
 }
 
-fn get_datatype_for_field(field_name: &str) -> Result<Option<DataType>, DynonParseError> {
-    static COLUMN_DATATYPES: LazyLock<HashMap<&str, DataType>> = LazyLock::new(|| {
-        HashMap::from([
-            ("Session Time", DOUBLE_DECIMAL_TYPE),
-            (
-                "GPS Date & Time",
-                DataType::Timestamp(arrow::datatypes::TimeUnit::Second, Some("UTC".into())),
-            ),
-            ("Latitude", LAT_LONG_TYPE),
-            ("Longitude", LAT_LONG_TYPE),
-            ("GPS Altitude", DataType::Int32),
-            ("Pressure Altitude", DataType::Int32),
-            ("Ground Speed", SPEED_TYPE),
-            ("Indicated Airspeed", SPEED_TYPE),
-            ("True Airspeed", SPEED_TYPE),
-            ("Ground Track", COMPASS_HEADING_TYPE),
-            ("Magnetic Heading", COMPASS_HEADING_TYPE),
-            ("Mag Var", COMPASS_HEADING_TYPE),
-            ("Pitch", COMPASS_HEADING_TYPE),
-            ("Roll", COMPASS_HEADING_TYPE),
-            ("Turn Rate", SPEED_TYPE),
-            ("Lateral Accel", DOUBLE_DECIMAL_TYPE),
-            ("Vertical Accel", SINGLE_DECIMAL_TYPE),
-            ("Vertical Speed", SPEED_TYPE),
-            ("AP Engaged", DataType::UInt8),
-            ("AP Roll Mode", DataType::UInt8),
-            ("Oil Pressure", DataType::Int16),
-            ("Oil Temp", DataType::Int16),
-            ("Manifold Pressure", SINGLE_DECIMAL_TYPE),
-            ("Fuel Pressure", SINGLE_DECIMAL_TYPE),
-            ("Fuel Remaining", SINGLE_DECIMAL_TYPE),
-            ("Amps", SINGLE_DECIMAL_TYPE),
-            ("Hobbs Time", SINGLE_DECIMAL_TYPE),
-            ("Tach Time", SINGLE_DECIMAL_TYPE),
-            ("Percent Power", DataType::UInt8),
+fn get_datatype_for_field(field_name: &str) -> ColumnKind {
+    static SKIP_REGEXES: LazyLock<RegexSet> = LazyLock::new(|| {
+        RegexSet::new(vec![
+            r"^CDI.+$",
+            r"^Transponder.+$",
+            r"^Thermocouple.+$",
+            r"^GP Input.+$",
+            r"^(LEFT|RIGHT) LEVEL$",
+            r"^OIL (PRESSURE|TEMPERATURE)$",
         ])
+        .unwrap()
     });
 
     static COLUMN_DATATYPE_REGEXES: LazyLock<Vec<(Regex, DataType)>> = LazyLock::new(|| {
@@ -264,61 +254,64 @@ fn get_datatype_for_field(field_name: &str) -> Result<Option<DataType>, DynonPar
         ]
     });
 
-    static SKIP_PARSE_COLUMNS: LazyLock<HashSet<&str>> = LazyLock::new(|| {
-        HashSet::from([
-            "GPS Fix Quality",
-            "Number of Satellites",
-            "Cross Track Error",
-            "Destination Waypoint ID",
-            "Range to Destination",
-            "Bearing to Destination",
-            "System Time",
-            "Angle of Attack",
-            "OAT",
-            "Barometer Setting",
-            "Density Altitude",
-            "Wind Direction",
-            "Wind Speed",
-            "Heading Bug",
-            "Altitude Bug",
-            "Airspeed Bug",
-            "Vertical Speed Bug",
-            "Course",
-            "Glideslope",
-            "ELEV POSITION",
-            "FLAPS POSITION",
-            "PHEAT CONTACT",
-            "FUEL PRESSURE",
-            "Contacts",
-            "EGT Leaning State",
-        ])
-    });
+    let data_type = match field_name {
+        "GPS Fix Quality"
+        | "Number of Satellites"
+        | "Cross Track Error"
+        | "Destination Waypoint ID"
+        | "Range to Destination"
+        | "Bearing to Destination"
+        | "System Time"
+        | "Angle of Attack"
+        | "OAT"
+        | "Barometer Setting"
+        | "Density Altitude"
+        | "Wind Direction"
+        | "Wind Speed"
+        | "Heading Bug"
+        | "Altitude Bug"
+        | "Airspeed Bug"
+        | "Vertical Speed Bug"
+        | "Course"
+        | "Glideslope"
+        | "ELEV POSITION"
+        | "FLAPS POSITION"
+        | "PHEAT CONTACT"
+        | "FUEL PRESSURE"
+        | "Contacts"
+        | "EGT Leaning State" => return ColumnKind::Skipped,
+        "Session Time" | "Lateral Accel" => Some(DOUBLE_DECIMAL_TYPE),
+        "Latitude" | "Longitude" => Some(LAT_LONG_TYPE),
+        "GPS Altitude" | "Pressure Altitude" => Some(DataType::Int32),
+        "Ground Speed" | "Indicated Airspeed" | "True Airspeed" | "Turn Rate"
+        | "Vertical Speed" => Some(SPEED_TYPE),
+        "Ground Track" | "Magnetic Heading" | "Mag Var" | "Pitch" | "Roll" => {
+            Some(COMPASS_HEADING_TYPE)
+        }
+        "Vertical Accel" | "Manifold Pressure" | "Fuel Pressure" | "Fuel Remaining" | "Amps"
+        | "Hobbs Time" | "Tach Time" => Some(SINGLE_DECIMAL_TYPE),
+        "AP Engaged" | "AP Roll Mode" => Some(DataType::UInt8),
+        "Oil Pressure" | "Oil Temp" => Some(DataType::Int16),
+        "Percent Power" => Some(DataType::UInt8),
+        "GPS Date & Time" => Some(DataType::Timestamp(
+            arrow::datatypes::TimeUnit::Second,
+            Some("UTC".into()),
+        )),
+        _ => {
+            if SKIP_REGEXES.is_match(field_name) {
+                return ColumnKind::Skipped;
+            }
+            COLUMN_DATATYPE_REGEXES
+                .iter()
+                .find(|(re, _)| re.is_match(field_name))
+                .map(|(_, data_type)| data_type.clone())
+        }
+    };
+    let Some(data_type) = data_type else {
+        return ColumnKind::Unknown;
+    };
 
-    static SKIP_REGEXES: LazyLock<RegexSet> = LazyLock::new(|| {
-        RegexSet::new(vec![
-            r"^CDI.+$",
-            r"^Transponder.+$",
-            r"^Thermocouple.+$",
-            r"^GP Input.+$",
-            r"^(LEFT|RIGHT) LEVEL$",
-            r"^OIL (PRESSURE|TEMPERATURE)$",
-        ])
-        .unwrap()
-    });
-
-    if SKIP_PARSE_COLUMNS.contains(field_name) || SKIP_REGEXES.is_match(field_name) {
-        return Ok(None);
-    }
-    if let Some(data_type) = COLUMN_DATATYPES.get(field_name).or_else(|| {
-        COLUMN_DATATYPE_REGEXES
-            .iter()
-            .find(|(re, _)| re.is_match(field_name))
-            .map(|(_, data_type)| data_type)
-    }) {
-        return Ok(Some(data_type.clone()));
-    }
-
-    Err(DynonParseError::UnknownColumn(field_name.to_string()))
+    ColumnKind::Parsed(data_type)
 }
 
 fn infer_implicit_unit_for_field(field_name: &str) -> Option<Measurement> {
