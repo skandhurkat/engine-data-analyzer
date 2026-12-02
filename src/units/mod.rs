@@ -35,7 +35,7 @@ macro_rules! define_units {
                 }
             }
 
-            fn convert_from(&self, val: $quantity) -> f32 {
+            fn convert_from(self, val: $quantity) -> f32 {
                 match self {
                     $(
                         Self::$variant => val.get::<$unit>(),
@@ -43,15 +43,15 @@ macro_rules! define_units {
                 }
             }
 
-            pub fn convert(&self, to_unit: &Self, val: f32) -> f32 {
-                if *self == *to_unit {
+            pub fn convert(self, to_unit: Self, val: f32) -> f32 {
+                if self == to_unit {
                     return val;
                 }
                 to_unit.convert_from(self.to_quantity(val))
             }
 
             pub fn as_str(&self) -> &'static str {
-                match(self) {
+                match self {
                     $(
                         Self::$variant => $symbol,
                     )*
@@ -188,8 +188,8 @@ macro_rules! measurement {
 
         impl Measurement {
             pub fn convert(
-                &self,
-                to: &Self,
+                self,
+                to: Self,
                 value: f32,
             ) -> Option<f32> {
                 match (self, to) {
@@ -259,13 +259,13 @@ mod tests {
         let m = Measurement::Acceleration(AccelerationUnit::StandardGravity);
         let value: f32 = 0.6;
         let converted = m.convert(
-            &Measurement::Acceleration(AccelerationUnit::StandardGravity),
+            Measurement::Acceleration(AccelerationUnit::StandardGravity),
             value,
         );
         assert_ne!(converted, None);
         assert_eq!(converted.unwrap(), value);
 
-        let converted_fail = m.convert(&Measurement::Angle(AngleUnit::Degree), value);
+        let converted_fail = m.convert(Measurement::Angle(AngleUnit::Degree), value);
         assert_eq!(converted_fail, None);
     }
 
@@ -273,12 +273,12 @@ mod tests {
     fn test_angle_conversion() {
         let m = Measurement::Angle(AngleUnit::Degree);
         let value: f32 = 30.0;
-        let converted = m.convert(&Measurement::Angle(AngleUnit::Degree), value);
+        let converted = m.convert(Measurement::Angle(AngleUnit::Degree), value);
         assert_ne!(converted, None);
         assert_eq!(converted.unwrap(), value);
 
         let converted_fail = m.convert(
-            &Measurement::AngularVelocity(AngularVelocityUnit::RevolutionPerMinute),
+            Measurement::AngularVelocity(AngularVelocityUnit::RevolutionPerMinute),
             value,
         );
         assert_eq!(converted_fail, None);
@@ -292,7 +292,7 @@ mod tests {
             let value_sm: f32 = 0.9320568;
             let value_nm: f32 = 0.8099352;
 
-            let converted_km = m.convert(&Measurement::Length(LengthUnit::Kilometer), value_km);
+            let converted_km = m.convert(Measurement::Length(LengthUnit::Kilometer), value_km);
             assert_ne!(converted_km, None);
             assert!(approx_eq!(
                 f32,
@@ -304,7 +304,7 @@ mod tests {
                 }
             ));
 
-            let converted_sm = m.convert(&Measurement::Length(LengthUnit::StatuteMile), value_km);
+            let converted_sm = m.convert(Measurement::Length(LengthUnit::StatuteMile), value_km);
             assert_ne!(converted_sm, None);
             assert!(approx_eq!(
                 f32,
@@ -316,7 +316,7 @@ mod tests {
                 }
             ));
 
-            let converted_nm = m.convert(&Measurement::Length(LengthUnit::NauticalMile), value_km);
+            let converted_nm = m.convert(Measurement::Length(LengthUnit::NauticalMile), value_km);
             assert_ne!(converted_nm, None);
             assert!(approx_eq!(
                 f32,
@@ -334,7 +334,7 @@ mod tests {
             let value_km: f32 = 5.632704;
             let value_nm: f32 = 3.041417;
 
-            let converted_km = m.convert(&Measurement::Length(LengthUnit::Kilometer), value_sm);
+            let converted_km = m.convert(Measurement::Length(LengthUnit::Kilometer), value_sm);
             assert_ne!(converted_km, None);
             assert!(approx_eq!(
                 f32,
@@ -346,7 +346,7 @@ mod tests {
                 }
             ));
 
-            let converted_sm = m.convert(&Measurement::Length(LengthUnit::StatuteMile), value_sm);
+            let converted_sm = m.convert(Measurement::Length(LengthUnit::StatuteMile), value_sm);
             assert_ne!(converted_sm, None);
             assert!(approx_eq!(
                 f32,
@@ -358,7 +358,7 @@ mod tests {
                 }
             ));
 
-            let converted_nm = m.convert(&Measurement::Length(LengthUnit::NauticalMile), value_sm);
+            let converted_nm = m.convert(Measurement::Length(LengthUnit::NauticalMile), value_sm);
             assert_ne!(converted_nm, None);
             assert!(approx_eq!(
                 f32,
