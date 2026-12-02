@@ -3,7 +3,6 @@ use crate::units::*;
 use arrow::compute::concat_batches;
 use arrow::csv::ReaderBuilder;
 use arrow::datatypes::{DataType, Field, Schema, SchemaBuilder};
-use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
 use regex::{Regex, RegexSet};
 use spdlog::prelude::{debug, error, trace, warn};
@@ -13,8 +12,37 @@ use std::io::{BufRead, BufReader};
 use std::ops::Deref;
 use std::path::Path;
 use std::sync::{Arc, LazyLock};
+use thiserror::Error;
 
-pub fn try_parse_dynon<P>(file_path: P) -> Result<Vec<RecordBatch>, Box<dyn std::error::Error>>
+#[derive(Debug, Error)]
+pub enum DynonParseError {
+    #[error("I/O error reading input")]
+    Io(#[from] std::io::Error),
+
+    #[error("not a Dynon file: expected first column \"Session Time\", found {found:?}")]
+    NotDynon { found: String },
+
+    #[error("Could not read header from file")]
+    NoHeader,
+
+    #[error("unknown column {0:?}")]
+    UnknownColumn(String),
+
+    #[error("unrecognized unit {unit:?}")]
+    UnknownUnit { unit: String },
+
+    #[error("bad session time on line {line}")]
+    BadSessionTime {
+        line: usize,
+        #[source]
+        source: std::num::ParseFloatError,
+    },
+
+    #[error(transparent)]
+    Arrow(#[from] arrow::error::ArrowError),
+}
+
+pub fn try_parse_dynon<P>(file_path: P) -> Result<Vec<RecordBatch>, DynonParseError>
 where
     P: AsRef<Path> + std::fmt::Debug,
 {
@@ -35,7 +63,7 @@ where
     Ok(record_batches)
 }
 
-fn open_file<P>(file_path: P) -> std::io::Result<BufReader<File>>
+fn open_file<P>(file_path: P) -> Result<BufReader<File>, DynonParseError>
 where
     P: AsRef<Path>,
 {
@@ -43,15 +71,19 @@ where
     Ok(BufReader::new(file))
 }
 
-fn parse_header(file_buf: &mut BufReader<File>) -> std::io::Result<(Schema, usize, Vec<usize>)> {
+fn parse_header(
+    file_buf: &mut BufReader<File>,
+) -> Result<(Schema, usize, Vec<usize>), DynonParseError> {
     let mut lines = file_buf.lines();
 
-    let Some(Ok(header)) = lines.next() else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "Could not read header from file",
-        ));
+    let header = match lines.next() {
+        Some(Ok(header)) => header,
+        Some(Err(error)) => return Err(DynonParseError::Io(error)),
+        None => {
+            return Err(DynonParseError::NoHeader);
+        }
     };
+
     let num_fields = header.matches(',').count() + 1;
 
     let fields = header.split(',').map(|s| s.trim());
@@ -61,10 +93,9 @@ fn parse_header(file_buf: &mut BufReader<File>) -> std::io::Result<(Schema, usiz
     schema_builder.metadata_mut().insert("vendor", "Dynon");
     for (i, f) in fields.enumerate() {
         if i == 0 && f != "Session Time" {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "Not a Dynon file, does not start with Session Time as the first field",
-            ));
+            return Err(DynonParseError::NotDynon {
+                found: f.to_string(),
+            });
         }
         if f.is_empty() {
             continue;
@@ -87,10 +118,10 @@ fn parse_header(file_buf: &mut BufReader<File>) -> std::io::Result<(Schema, usiz
     Ok((schema_builder.finish(), num_fields, fields_to_parse))
 }
 
-fn field_from_header(field_header: &str) -> Result<Option<Field>, String> {
+fn field_from_header(field_header: &str) -> Result<Option<Field>, DynonParseError> {
     trace!("Parsing {field_header}");
     let Some((field_name, unit_str)) = split_name_and_unit_for_field(field_header) else {
-        return Err(format!("Could not parse {field_header}"));
+        return Err(DynonParseError::UnknownColumn(field_header.to_string()));
     };
     let Some(data_type) = get_datatype_for_field(field_name)? else {
         return Ok(None);
@@ -116,7 +147,7 @@ fn split_name_and_unit_for_field(field: &str) -> Option<(&str, Option<&str>)> {
     Some((field_name, unit))
 }
 
-fn parse_unit_str(unit_str: &str) -> Result<Option<Measurement>, String> {
+fn parse_unit_str(unit_str: &str) -> Result<Option<Measurement>, DynonParseError> {
     static UNIT_PARSER_MAP: LazyLock<HashMap<&str, Measurement>> = LazyLock::new(|| {
         HashMap::from([
             ("deg", Measurement::Angle(AngleUnit::Degree)),
@@ -171,11 +202,13 @@ fn parse_unit_str(unit_str: &str) -> Result<Option<Measurement>, String> {
     } else if NON_UNIT_SET.contains(unit_str) {
         Ok(None)
     } else {
-        Err(format!("Failed to parse unit {unit_str}"))
+        Err(DynonParseError::UnknownUnit {
+            unit: unit_str.to_string(),
+        })
     }
 }
 
-fn get_datatype_for_field(field_name: &str) -> Result<Option<DataType>, String> {
+fn get_datatype_for_field(field_name: &str) -> Result<Option<DataType>, DynonParseError> {
     static COLUMN_DATATYPES: LazyLock<HashMap<&str, DataType>> = LazyLock::new(|| {
         HashMap::from([
             ("Session Time", DOUBLE_DECIMAL_TYPE),
@@ -288,7 +321,7 @@ fn get_datatype_for_field(field_name: &str) -> Result<Option<DataType>, String> 
         return Ok(Some(data_type.clone()));
     }
 
-    Err(format!("Unknown field name {field_name}"))
+    Err(DynonParseError::UnknownColumn(field_name.to_string()))
 }
 
 fn infer_implicit_unit_for_field(field_name: &str) -> Option<Measurement> {
@@ -335,7 +368,7 @@ fn parse_csv(
     schema: Arc<Schema>,
     num_fields: usize,
     fields_to_parse: Vec<usize>,
-) -> Result<Vec<RecordBatch>, Box<dyn std::error::Error>> {
+) -> Result<Vec<RecordBatch>, DynonParseError> {
     let mut csv_decoder = get_csv_decoder(&schema, num_fields, fields_to_parse);
     let num_commas = num_fields - 1;
     let mut record_batches: Vec<RecordBatch> = Vec::new();
@@ -350,7 +383,15 @@ fn parse_csv(
             continue;
         }
 
-        let system_time = line.split(',').next().unwrap().parse::<f32>()?;
+        let system_time = line
+            .split(',')
+            .next()
+            .unwrap()
+            .parse::<f32>()
+            .map_err(|source| DynonParseError::BadSessionTime {
+                line: index,
+                source,
+            })?;
         if system_time < prev_system_time {
             trace!(
                 "System time rollback found at line {index}, {prev_system_time} ⇒ {system_time}, flushing records"
@@ -406,7 +447,7 @@ fn flush_csv_decoder(
     csv_decoder: &mut arrow::csv::reader::Decoder,
     pending_records: &mut Vec<RecordBatch>,
     record_batches: &mut Vec<RecordBatch>,
-) -> Result<(), ArrowError> {
+) -> Result<(), DynonParseError> {
     trace!("Flushing CSV decoder");
     if let Some(opt_record) = csv_decoder.flush()? {
         pending_records.push(opt_record);
