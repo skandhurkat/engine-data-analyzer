@@ -6,7 +6,7 @@ use arrow::datatypes::{DataType, Field, Schema, SchemaBuilder};
 use arrow::error::ArrowError;
 use arrow::record_batch::RecordBatch;
 use regex::Regex;
-use spdlog::prelude::{debug, error, trace};
+use spdlog::prelude::{debug, error, trace, warn};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -405,11 +405,17 @@ fn flush_csv_decoder(
     record_batches: &mut Vec<RecordBatch>,
 ) -> Result<(), ArrowError> {
     trace!("Flushing CSV decoder");
-    pending_records.push(csv_decoder.flush()?.unwrap());
-    record_batches.push(concat_batches(
-        &pending_records[0].schema(),
-        &*pending_records,
-    )?);
-    pending_records.clear();
+    if let Some(opt_record) = csv_decoder.flush()? {
+        pending_records.push(opt_record);
+    }
+    if !pending_records.is_empty() {
+        record_batches.push(concat_batches(
+            &pending_records[0].schema(),
+            &*pending_records,
+        )?);
+        pending_records.clear();
+    } else {
+        warn!("No data found, record was not added");
+    }
     Ok(())
 }
