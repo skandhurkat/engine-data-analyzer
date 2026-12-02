@@ -8,7 +8,7 @@ pub mod parsers;
 pub mod schema;
 pub mod units;
 
-use parsers::dynon::*;
+use parsers::*;
 
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
@@ -28,7 +28,7 @@ fn main() {
 
     println!("Reading {}", file_path.display());
 
-    let res = try_parse_dynon(file_path);
+    let res = try_parse(file_path);
     match res {
         Ok(record_batches) => {
             println!(

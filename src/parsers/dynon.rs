@@ -7,14 +7,12 @@ use arrow::record_batch::RecordBatch;
 use log::{error, info, trace, warn};
 use regex::{Regex, RegexSet};
 use std::collections::{HashMap, HashSet};
-use std::fs::File;
-use std::io::{BufRead, BufReader};
-use std::path::Path;
+use std::io::BufRead;
 use std::sync::LazyLock;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
-pub enum DynonParseError {
+pub enum DynonParserError {
     #[error("I/O error reading input")]
     Io(#[from] std::io::Error),
 
@@ -41,19 +39,16 @@ pub enum DynonParseError {
     Arrow(#[from] arrow::error::ArrowError),
 }
 
-pub fn try_parse_dynon<P>(file_path: P) -> Result<Vec<RecordBatch>, DynonParseError>
-where
-    P: AsRef<Path> + std::fmt::Debug,
-{
-    info!("Trying to parse Dynon file {:?}", file_path);
-    let mut file_buf = open_file(&file_path)?;
-    trace!("Reading header from {:?}", file_path);
-    let (schema, num_fields, columns_to_parse) = parse_header(&mut file_buf)?;
+pub fn try_parse_dynon(
+    mut reader: &mut impl BufRead,
+) -> Result<Vec<RecordBatch>, DynonParserError> {
+    trace!("Reading header");
+    let (schema, num_fields, columns_to_parse) = parse_header(&mut reader)?;
     let schema: SchemaRef = schema.into();
     trace!("Read header, constructing CSV reader");
     trace!("Schema: {schema}, metadata: {:?}", schema.metadata());
     trace!("Columns to parse: {:?}", columns_to_parse);
-    let record_batches = parse_csv(&mut file_buf, &schema, num_fields, columns_to_parse)?;
+    let record_batches = parse_csv(&mut reader, &schema, num_fields, columns_to_parse)?;
     info!(
         "Dynon file parsed, {} sessions detected",
         record_batches.len()
@@ -61,24 +56,16 @@ where
     Ok(record_batches)
 }
 
-fn open_file<P>(file_path: P) -> Result<BufReader<File>, DynonParseError>
-where
-    P: AsRef<Path>,
-{
-    let file = File::open(file_path)?;
-    Ok(BufReader::new(file))
-}
-
 fn parse_header(
-    file_buf: &mut BufReader<File>,
-) -> Result<(Schema, usize, Vec<usize>), DynonParseError> {
+    file_buf: &mut impl BufRead,
+) -> Result<(Schema, usize, Vec<usize>), DynonParserError> {
     let mut lines = file_buf.lines();
 
     let header = match lines.next() {
         Some(Ok(header)) => header,
-        Some(Err(error)) => return Err(DynonParseError::Io(error)),
+        Some(Err(error)) => return Err(DynonParserError::Io(error)),
         None => {
-            return Err(DynonParseError::NoHeader);
+            return Err(DynonParserError::NoHeader);
         }
     };
 
@@ -91,7 +78,7 @@ fn parse_header(
     schema_builder.metadata_mut().insert("vendor", "Dynon");
     for (i, f) in fields.enumerate() {
         if i == 0 && f != "Session Time" {
-            return Err(DynonParseError::NotDynon {
+            return Err(DynonParserError::NotDynon {
                 found: f.to_string(),
             });
         }
@@ -122,10 +109,12 @@ enum ColumnKind {
     Unknown,
 }
 
-fn field_from_header(field_header: &str) -> Result<Option<Field>, DynonParseError> {
+fn field_from_header(field_header: &str) -> Result<Option<Field>, DynonParserError> {
     trace!("Parsing {field_header}");
     let Some((field_name, unit_str)) = split_name_and_unit_for_field(field_header) else {
-        return Err(DynonParseError::CannotParseColumn(field_header.to_string()));
+        return Err(DynonParserError::CannotParseColumn(
+            field_header.to_string(),
+        ));
     };
     let data_type = match get_datatype_for_field(field_name) {
         ColumnKind::Unknown => {
@@ -156,7 +145,7 @@ fn split_name_and_unit_for_field(field: &str) -> Option<(&str, Option<&str>)> {
     Some((field_name, unit))
 }
 
-fn parse_unit_str(unit_str: &str) -> Result<Option<Measurement>, DynonParseError> {
+fn parse_unit_str(unit_str: &str) -> Result<Option<Measurement>, DynonParserError> {
     static UNIT_PARSER_MAP: LazyLock<HashMap<&str, Measurement>> = LazyLock::new(|| {
         HashMap::from([
             ("deg", Measurement::Angle(AngleUnit::Degree)),
@@ -211,7 +200,7 @@ fn parse_unit_str(unit_str: &str) -> Result<Option<Measurement>, DynonParseError
     } else if NON_UNIT_SET.contains(unit_str) {
         Ok(None)
     } else {
-        Err(DynonParseError::UnknownUnit {
+        Err(DynonParserError::UnknownUnit {
             unit: unit_str.to_string(),
         })
     }
@@ -351,11 +340,11 @@ fn infer_implicit_unit_for_field(field_name: &str) -> Option<Measurement> {
 }
 
 fn parse_csv(
-    file_buf: &mut BufReader<File>,
+    file_buf: &mut impl BufRead,
     schema: &SchemaRef,
     num_fields: usize,
     fields_to_parse: Vec<usize>,
-) -> Result<Vec<RecordBatch>, DynonParseError> {
+) -> Result<Vec<RecordBatch>, DynonParserError> {
     let mut csv_decoder = get_csv_decoder(schema, num_fields, fields_to_parse);
     let num_commas = num_fields - 1;
     let mut record_batches: Vec<RecordBatch> = Vec::new();
@@ -375,7 +364,7 @@ fn parse_csv(
             .next()
             .unwrap()
             .parse::<f32>()
-            .map_err(|source| DynonParseError::BadSessionTime {
+            .map_err(|source| DynonParserError::BadSessionTime {
                 line: index,
                 source,
             })?;
@@ -434,7 +423,7 @@ fn flush_csv_decoder(
     csv_decoder: &mut arrow::csv::reader::Decoder,
     pending_records: &mut Vec<RecordBatch>,
     record_batches: &mut Vec<RecordBatch>,
-) -> Result<(), DynonParseError> {
+) -> Result<(), DynonParserError> {
     trace!("Flushing CSV decoder");
     if let Some(opt_record) = csv_decoder.flush()? {
         pending_records.push(opt_record);
