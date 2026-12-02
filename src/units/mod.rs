@@ -128,7 +128,7 @@ LengthUnit: Length {
 
 define_units!(
 PressureUnit: Pressure {
-    HectoPascal => uom::si::pressure::pascal, "hPa",
+    HectoPascal => uom::si::pressure::hectopascal, "hPa",
     InchOfMercury => uom::si::pressure::inch_of_mercury, "in Hg",
     PoundForcePerSquareInch => uom::si::pressure::pound_force_per_square_inch, "psi",
 }
