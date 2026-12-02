@@ -1,18 +1,14 @@
-[package]
-name = "engine-data-analyzer"
-version = "0.1.0"
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+default-members = ["crates/eda-core", "crates/eda-cli"]  # plain `cargo build` skips the GUI
+
+[workspace.package]
 edition = "2024"
 rust-version = "1.100"
+version = "0.1.0"
 
-[dependencies]
+[workspace.dependencies]
 arrow = { version = "60", default-features = false, features = ["csv", "chrono-tz"] }
-clap = { version = "4", features = ["derive"] }
-clap-verbosity-flag = "3"
-env_logger = "0.11.12"
 log = "0.4"
-regex = "1"
 thiserror = "2"
-uom = "0.38.0"
-
-[dev-dependencies]
-float-cmp = "0.10.0"

@@ -1,14 +1,7 @@
-#[macro_use]
-extern crate uom;
-
 use clap::Parser;
+use eda_core::try_parse;
 use std::path::PathBuf;
-
-pub mod parsers;
-pub mod schema;
-pub mod units;
-
-use parsers::*;
+use std::process::ExitCode;
 
 #[derive(Parser, Debug)]
 #[command(version, about, long_about = None)]
@@ -18,7 +11,7 @@ struct Arguments {
     verbosity: clap_verbosity_flag::Verbosity<clap_verbosity_flag::WarnLevel>,
 }
 
-fn main() {
+fn main() -> ExitCode {
     let args: Arguments = Arguments::parse();
     let file_path = &args.input_file_path;
 
@@ -36,7 +29,16 @@ fn main() {
                 record_batches.len(),
                 record_batches.iter().map(|rb| rb.num_rows()).sum::<usize>()
             );
+            ExitCode::SUCCESS
         }
-        Err(error) => panic!("{error}"),
+        Err(e) => {
+            eprintln!("error: {e}");
+            let mut source = std::error::Error::source(&e);
+            while let Some(s) = source {
+                eprintln!("  caused by: {s}");
+                source = s.source();
+            }
+            ExitCode::FAILURE
+        }
     }
 }

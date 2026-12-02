@@ -452,13 +452,21 @@ dependencies = [
 ]
 
 [[package]]
-name = "engine-data-analyzer"
+name = "eda-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "clap-verbosity-flag",
+ "eda-core",
+ "env_logger",
+ "log",
+]
+
+[[package]]
+name = "eda-core"
 version = "0.1.0"
 dependencies = [
  "arrow",
- "clap",
- "clap-verbosity-flag",
- "env_logger",
  "float-cmp",
  "log",
  "regex",
