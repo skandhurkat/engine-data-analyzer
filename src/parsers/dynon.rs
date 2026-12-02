@@ -231,7 +231,7 @@ fn get_datatype_for_field(field_name: &str) -> ColumnKind {
             ),
             (Regex::new(r"^RPM [LR]$").unwrap(), DataType::UInt16),
             (
-                Regex::new(r"(Total )?Fuel Flow( \d+)?$").unwrap(),
+                Regex::new(r"^(Total )?Fuel Flow( \d+)?$").unwrap(),
                 SINGLE_DECIMAL_TYPE,
             ),
             (
