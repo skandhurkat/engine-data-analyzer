@@ -34,13 +34,22 @@ pub enum DynonParserError {
 }
 
 pub fn try_parse_dynon(reader: &mut impl BufRead) -> Result<Vec<RecordBatch>, DynonParserError> {
+    // Batch 16k rows for reading at a time.
+    const BATCH_SIZE: usize = 16 * 1024;
+    try_parse(reader, BATCH_SIZE)
+}
+
+fn try_parse(
+    reader: &mut impl BufRead,
+    batch_size: usize,
+) -> Result<Vec<RecordBatch>, DynonParserError> {
     trace!("Reading header");
     let (schema, num_fields, columns_to_parse) = parse_header(reader)?;
     let schema: SchemaRef = schema.into();
     trace!("Read header, constructing CSV reader");
     trace!("Schema: {schema}, metadata: {:?}", schema.metadata());
     trace!("Columns to parse: {:?}", columns_to_parse);
-    let record_batches = parse_csv(reader, &schema, num_fields, columns_to_parse)?;
+    let record_batches = parse_csv(reader, &schema, num_fields, columns_to_parse, batch_size)?;
     info!(
         "Dynon file parsed, {} sessions detected",
         record_batches.len()
@@ -316,8 +325,9 @@ fn parse_csv(
     schema: &SchemaRef,
     num_fields: usize,
     fields_to_parse: Vec<usize>,
+    batch_size: usize,
 ) -> Result<Vec<RecordBatch>, DynonParserError> {
-    let mut csv_decoder = get_csv_decoder(schema, num_fields, fields_to_parse);
+    let mut csv_decoder = get_csv_decoder(schema, num_fields, fields_to_parse, batch_size);
     let num_commas = num_fields - 1;
     let mut record_batches: Vec<RecordBatch> = Vec::new();
 
@@ -376,12 +386,10 @@ fn get_csv_decoder(
     schema: &SchemaRef,
     num_fields: usize,
     fields_to_parse: Vec<usize>,
+    batch_size: usize,
 ) -> arrow::csv::reader::Decoder {
     // The size of fields should match the size of the vector of fields to be parsed.
     assert_eq!(schema.fields().len(), fields_to_parse.len());
-
-    // Allocate 16k rows of capacity.
-    const BUFFER_SIZE: usize = 16 * 1024;
 
     // Construct a new schema that's padded to the maximum number of fields
     let mut padded_fields: Vec<FieldRef> = (0..num_fields)
@@ -394,7 +402,7 @@ fn get_csv_decoder(
     let padded_schema: SchemaRef = Schema::new(padded_fields).into();
     ReaderBuilder::new(padded_schema)
         .with_header(false)
-        .with_batch_size(BUFFER_SIZE)
+        .with_batch_size(batch_size)
         .with_projection(fields_to_parse)
         .build_decoder()
 }
