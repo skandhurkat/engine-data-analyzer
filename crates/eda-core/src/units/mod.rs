@@ -80,15 +80,9 @@ macro_rules! define_units {
 }
 
 define_units!(
-RatioUnit: Ratio {
-    Ratio => uom::si::ratio::ratio, "",
-    Percent => uom::si::ratio::percent, "%",
-}
-);
-
-define_units!(
 AccelerationUnit: Acceleration {
     StandardGravity => uom::si::acceleration::standard_gravity, "g",
+    MeterPerSecondSquare => uom::si::acceleration::meter_per_second_squared, "m/s²"
 }
 );
 
@@ -121,8 +115,8 @@ define_units!(
 LengthUnit: Length {
     Foot => uom::si::length::foot, "ft",
     Kilometer => uom::si::length::kilometer, "km",
-    StatuteMile => uom::si::length::mile, "sm",
-    NauticalMile => uom::si::length::nautical_mile, "nm",
+    StatuteMile => uom::si::length::mile, "SM",
+    NauticalMile => uom::si::length::nautical_mile, "NM",
 }
 );
 
@@ -135,9 +129,25 @@ PressureUnit: Pressure {
 );
 
 define_units!(
+RatioUnit: Ratio {
+    Ratio => uom::si::ratio::ratio, "",
+    Percent => uom::si::ratio::percent, "%",
+}
+);
+
+define_units!(
 TemperatureUnit: ThermodynamicTemperature {
-    DegreeCelsius => uom::si::thermodynamic_temperature::degree_celsius, "℃",
-    DegreeFahrenheit => uom::si::thermodynamic_temperature::degree_fahrenheit, "℉",
+    DegreeCelsius => uom::si::thermodynamic_temperature::degree_celsius, "°C",
+    DegreeFahrenheit => uom::si::thermodynamic_temperature::degree_fahrenheit, "°F",
+}
+);
+
+define_units!(
+TimeUnit: Time {
+    MilliSecond => uom::si::time::millisecond, "ms",
+    Second => uom::si::time::second, "s",
+    Minute => uom::si::time::minute, "min",
+    Hour => uom::si::time::hour, "hr",
 }
 );
 
@@ -161,15 +171,6 @@ define_units!(
 VolumeRateUnit: VolumeRate {
     GallonPerHour => gallon_per_hour, "gph",
     LiterPerHour => liter_per_hour, "l/h"
-}
-);
-
-define_units!(
-TimeUnit: Time {
-    MilliSecond => uom::si::time::millisecond, "ms",
-    Second => uom::si::time::second, "s",
-    Minute => uom::si::time::minute, "min",
-    Hour => uom::si::time::hour, "hr",
 }
 );
 
@@ -234,7 +235,6 @@ macro_rules! measurement {
 }
 
 measurement! {
-    Ratio(RatioUnit),
     Acceleration(AccelerationUnit),
     Angle(AngleUnit),
     AngularVelocity(AngularVelocityUnit),
@@ -242,133 +242,193 @@ measurement! {
     ElectricPotential(ElectricPotentialUnit),
     Length(LengthUnit),
     Pressure(PressureUnit),
+    Ratio(RatioUnit),
     Temperature(TemperatureUnit),
+    Time(TimeUnit),
     Velocity(VelocityUnit),
     Volume(VolumeUnit),
     VolumeRate(VolumeRateUnit),
-    Time(TimeUnit),
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use float_cmp::{F32Margin, approx_eq};
+    use float_cmp::{F32Margin, assert_approx_eq};
+    use sif::parameterized;
 
-    #[test]
-    fn test_accelation_conversion() {
-        let m = Measurement::Acceleration(AccelerationUnit::StandardGravity);
-        let value: f32 = 0.6;
-        let converted = m.convert(
-            Measurement::Acceleration(AccelerationUnit::StandardGravity),
-            value,
-        );
-        assert_ne!(converted, None);
-        assert_eq!(converted.unwrap(), value);
-
-        let converted_fail = m.convert(Measurement::Angle(AngleUnit::Degree), value);
-        assert_eq!(converted_fail, None);
-    }
-
-    #[test]
-    fn test_angle_conversion() {
-        let m = Measurement::Angle(AngleUnit::Degree);
-        let value: f32 = 30.0;
-        let converted = m.convert(Measurement::Angle(AngleUnit::Degree), value);
-        assert_ne!(converted, None);
-        assert_eq!(converted.unwrap(), value);
-
-        let converted_fail = m.convert(
-            Measurement::AngularVelocity(AngularVelocityUnit::RevolutionPerMinute),
-            value,
-        );
-        assert_eq!(converted_fail, None);
-    }
-
-    #[test]
-    fn test_length_conversion() {
+    #[parameterized]
+    #[case(
+        Measurement::Acceleration(AccelerationUnit::StandardGravity),
+        1.5,
+        Measurement::Acceleration(AccelerationUnit::StandardGravity),
+        1.5
+    )]
+    #[case(
+        Measurement::Acceleration(AccelerationUnit::StandardGravity),
+        1.5,
+        Measurement::Acceleration(AccelerationUnit::MeterPerSecondSquare),
+        14.70998
+    )]
+    #[case(
+        Measurement::Angle(AngleUnit::Degree),
+        3.5,
+        Measurement::Angle(AngleUnit::Degree),
+        3.5
+    )]
+    #[case(
+        Measurement::AngularVelocity(AngularVelocityUnit::DegreePerSecond),
+        3.0,
+        Measurement::AngularVelocity(AngularVelocityUnit::RevolutionPerMinute),
+        0.5
+    )]
+    #[case(
+        Measurement::Length(LengthUnit::Kilometer),
+        1.5,
+        Measurement::Length(LengthUnit::StatuteMile),
+        0.9320568
+    )]
+    #[case(
+        Measurement::Length(LengthUnit::Kilometer),
+        1.5,
+        Measurement::Length(LengthUnit::NauticalMile),
+        0.8099352
+    )]
+    #[case(
+        Measurement::Length(LengthUnit::StatuteMile),
+        3.5,
+        Measurement::Length(LengthUnit::NauticalMile),
+        3.041417
+    )]
+    #[case(
+        Measurement::Pressure(PressureUnit::HectoPascal),
+        1013.2499,
+        Measurement::Pressure(PressureUnit::InchOfMercury),
+        29.92125
+    )]
+    #[case(
+        Measurement::Ratio(RatioUnit::Ratio),
+        0.284738,
+        Measurement::Ratio(RatioUnit::Percent),
+        28.4738
+    )]
+    #[case(
+        Measurement::Temperature(TemperatureUnit::DegreeCelsius),
+        37.0,
+        Measurement::Temperature(TemperatureUnit::DegreeFahrenheit),
+        98.59995
+    )]
+    #[case(
+        Measurement::Time(TimeUnit::MilliSecond),
+        1950.0,
+        Measurement::Time(TimeUnit::Second),
+        1.95
+    )]
+    #[case(
+        Measurement::Time(TimeUnit::Second),
+        3600.0,
+        Measurement::Time(TimeUnit::Minute),
+        60.0
+    )]
+    #[case(
+        Measurement::Time(TimeUnit::Second),
+        1800.0,
+        Measurement::Time(TimeUnit::Hour),
+        0.5
+    )]
+    #[case(
+        Measurement::Velocity(VelocityUnit::FootPerMinute),
+        1800.0,
+        Measurement::Velocity(VelocityUnit::Knot),
+        17.774513
+    )]
+    #[case(
+        Measurement::Velocity(VelocityUnit::FootPerMinute),
+        1400.0,
+        Measurement::Velocity(VelocityUnit::StatuteMilePerHour),
+        15.909091
+    )]
+    #[case(
+        Measurement::Velocity(VelocityUnit::Knot),
+        15.0021,
+        Measurement::Velocity(VelocityUnit::KilometerPerHour),
+        27.78389
+    )]
+    #[case(
+        Measurement::Volume(VolumeUnit::Gallon),
+        15.0021,
+        Measurement::Volume(VolumeUnit::Liter),
+        56.78913
+    )]
+    #[case(
+        Measurement::VolumeRate(VolumeRateUnit::GallonPerHour),
+        15.0021,
+        Measurement::VolumeRate(VolumeRateUnit::LiterPerHour),
+        56.78913
+    )]
+    fn test_conversion(unit_a: Measurement, value_a: f32, unit_b: Measurement, value_b: f32) {
         {
-            let m = Measurement::Length(LengthUnit::Kilometer);
-            let value_km: f32 = 1.5;
-            let value_sm: f32 = 0.9320568;
-            let value_nm: f32 = 0.8099352;
-
-            let converted_km = m.convert(Measurement::Length(LengthUnit::Kilometer), value_km);
-            assert_ne!(converted_km, None);
-            assert!(approx_eq!(
+            let converted = unit_a.convert(unit_b, value_a);
+            assert_ne!(converted, None);
+            assert_approx_eq!(
                 f32,
-                converted_km.unwrap(),
-                value_km,
+                converted.unwrap(),
+                value_b,
                 F32Margin {
-                    epsilon: 0.00001,
+                    epsilon: 0.0000_1,
                     ulps: 2
                 }
-            ));
-
-            let converted_sm = m.convert(Measurement::Length(LengthUnit::StatuteMile), value_km);
-            assert_ne!(converted_sm, None);
-            assert!(approx_eq!(
-                f32,
-                converted_sm.unwrap(),
-                value_sm,
-                F32Margin {
-                    epsilon: 0.00001,
-                    ulps: 2
-                }
-            ));
-
-            let converted_nm = m.convert(Measurement::Length(LengthUnit::NauticalMile), value_km);
-            assert_ne!(converted_nm, None);
-            assert!(approx_eq!(
-                f32,
-                converted_nm.unwrap(),
-                value_nm,
-                F32Margin {
-                    epsilon: 0.00001,
-                    ulps: 2
-                }
-            ));
+            );
         }
         {
-            let m = Measurement::Length(LengthUnit::StatuteMile);
-            let value_sm: f32 = 3.5;
-            let value_km: f32 = 5.632704;
-            let value_nm: f32 = 3.041417;
-
-            let converted_km = m.convert(Measurement::Length(LengthUnit::Kilometer), value_sm);
-            assert_ne!(converted_km, None);
-            assert!(approx_eq!(
+            let converted = unit_b.convert(unit_a, value_b);
+            assert_ne!(converted, None);
+            assert_approx_eq!(
                 f32,
-                converted_km.unwrap(),
-                value_km,
+                converted.unwrap(),
+                value_a,
                 F32Margin {
-                    epsilon: 0.00001,
+                    epsilon: 0.0000_1,
                     ulps: 2
                 }
-            ));
-
-            let converted_sm = m.convert(Measurement::Length(LengthUnit::StatuteMile), value_sm);
-            assert_ne!(converted_sm, None);
-            assert!(approx_eq!(
-                f32,
-                converted_sm.unwrap(),
-                value_sm,
-                F32Margin {
-                    epsilon: 0.00001,
-                    ulps: 2
-                }
-            ));
-
-            let converted_nm = m.convert(Measurement::Length(LengthUnit::NauticalMile), value_sm);
-            assert_ne!(converted_nm, None);
-            assert!(approx_eq!(
-                f32,
-                converted_nm.unwrap(),
-                value_nm,
-                F32Margin {
-                    epsilon: 0.00001,
-                    ulps: 2
-                }
-            ));
+            );
         }
+    }
+
+    #[parameterized]
+    #[case(Measurement::Acceleration(AccelerationUnit::MeterPerSecondSquare))]
+    #[case(Measurement::Acceleration(AccelerationUnit::StandardGravity))]
+    #[case(Measurement::Angle(AngleUnit::Degree))]
+    #[case(Measurement::AngularVelocity(AngularVelocityUnit::DegreePerSecond))]
+    #[case(Measurement::AngularVelocity(AngularVelocityUnit::RevolutionPerMinute))]
+    #[case(Measurement::ElectricCurrent(ElectricCurrentUnit::Ampere))]
+    #[case(Measurement::ElectricPotential(ElectricPotentialUnit::Volt))]
+    #[case(Measurement::Length(LengthUnit::Foot))]
+    #[case(Measurement::Length(LengthUnit::Kilometer))]
+    #[case(Measurement::Length(LengthUnit::NauticalMile))]
+    #[case(Measurement::Length(LengthUnit::StatuteMile))]
+    #[case(Measurement::Pressure(PressureUnit::HectoPascal))]
+    #[case(Measurement::Pressure(PressureUnit::InchOfMercury))]
+    #[case(Measurement::Pressure(PressureUnit::PoundForcePerSquareInch))]
+    #[case(Measurement::Ratio(RatioUnit::Percent))]
+    #[case(Measurement::Ratio(RatioUnit::Ratio))]
+    #[case(Measurement::Temperature(TemperatureUnit::DegreeCelsius))]
+    #[case(Measurement::Temperature(TemperatureUnit::DegreeFahrenheit))]
+    #[case(Measurement::Time(TimeUnit::Hour))]
+    #[case(Measurement::Time(TimeUnit::MilliSecond))]
+    #[case(Measurement::Time(TimeUnit::Minute))]
+    #[case(Measurement::Time(TimeUnit::Second))]
+    #[case(Measurement::Velocity(VelocityUnit::FootPerMinute))]
+    #[case(Measurement::Velocity(VelocityUnit::KilometerPerHour))]
+    #[case(Measurement::Velocity(VelocityUnit::Knot))]
+    #[case(Measurement::Velocity(VelocityUnit::StatuteMilePerHour))]
+    #[case(Measurement::Volume(VolumeUnit::Gallon))]
+    #[case(Measurement::Volume(VolumeUnit::Liter))]
+    #[case(Measurement::VolumeRate(VolumeRateUnit::GallonPerHour))]
+    #[case(Measurement::VolumeRate(VolumeRateUnit::LiterPerHour))]
+    fn test_unit_parsing_round_trip(m: Measurement) {
+        let unit_str = m.as_str();
+        let m_parsed = unit_str.parse::<Measurement>();
+        assert!(m_parsed.is_ok());
+        assert_eq!(m, m_parsed.unwrap());
     }
 }

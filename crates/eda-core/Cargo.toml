@@ -13,6 +13,4 @@ uom = "0.38"
 
 [dev-dependencies]
 float-cmp = "0.10"
-
-[lib]
-path = "src/lib.rs"
+sif = "0.1"
