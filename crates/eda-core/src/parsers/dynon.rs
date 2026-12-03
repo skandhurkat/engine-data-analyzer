@@ -329,7 +329,7 @@ fn parse_csv(
         let line = line?;
         if line.matches(',').count() != num_commas {
             trace!("Skipping incomplete line {index}");
-            skipped_lines = skipped_lines + 1;
+            skipped_lines += 1;
             continue;
         }
 
