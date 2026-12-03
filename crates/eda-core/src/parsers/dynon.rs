@@ -427,3 +427,145 @@ fn flush_csv_decoder(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow::array::AsArray;
+    use arrow::datatypes::{Decimal32Type, TimestampSecondType};
+    use std::io::Cursor;
+
+    #[test]
+    fn non_dynon_file_is_rejected() {
+        let mut cursor = Cursor::new("Foo,Bar\n15,243.9");
+        let res = try_parse(&mut cursor, 5);
+        assert!(res.is_err());
+        match res.err().unwrap() {
+            DynonParserError::NotDynon { found: f } => {
+                assert_eq!(f, "Foo")
+            }
+            err @ _ => panic!("Incorrect error type, expected NotDynon, got {}", err),
+        }
+    }
+
+    #[test]
+    fn unknown_column_is_ignored() -> Result<(), DynonParserError> {
+        let mut cursor = Cursor::new(
+            "Session Time,Foo,Latitude (deg)\n0.06,aardvark,\n1.06,chameleon,47.32756\n",
+        );
+        let res = try_parse(&mut cursor, 5)?;
+        assert_eq!(res.len(), 1);
+        let res = &res[0];
+        assert_eq!(
+            res.schema()
+                .fields()
+                .iter()
+                .map(|f| f.name())
+                .collect::<Vec<&String>>(),
+            vec!["Session Time", "Latitude"]
+        );
+        assert_eq!(
+            res.column_by_name("Session Time")
+                .unwrap()
+                .as_primitive::<Decimal32Type>()
+                .iter()
+                .map(|v| {
+                    assert_ne!(v, None);
+                    v.unwrap()
+                })
+                .collect::<Vec<i32>>(),
+            vec![6, 106]
+        );
+        assert_eq!(
+            res.column_by_name("Latitude")
+                .unwrap()
+                .as_primitive::<Decimal32Type>()
+                .iter()
+                .collect::<Vec<Option<i32>>>(),
+            vec![None, Some(47_32756)]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn session_time_rollback_starts_new_session() -> Result<(), DynonParserError> {
+        let lines = concat!(
+            "Session Time,GPS Date & Time,\n",
+            "0.06,2026-12-03 12:06:01,\n",
+            "1.24,2026-12-03 12:06:02,\n",
+            "0.05,2026-12-15 17:36:53,\n",
+            "1.06,2026-12-15 17:36:54,\n",
+            "2.56,2026-12-15 17:36:56,\n",
+        );
+        let mut cursor = Cursor::new(lines);
+        let res = try_parse(&mut cursor, 8)?;
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].num_rows(), 2);
+        assert_eq!(res[1].num_rows(), 3);
+        assert_eq!(
+            res[0]
+                .column(1)
+                .as_primitive::<TimestampSecondType>()
+                .value(0),
+            1796299561
+        );
+        assert_eq!(
+            res[1]
+                .column(1)
+                .as_primitive::<TimestampSecondType>()
+                .value(0),
+            1797356213
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn incomplete_lines_are_skipped() -> Result<(), DynonParserError> {
+        let lines = concat!(
+            "Session Time,Mag Var (deg),\n",
+            "0.06,14.9,\n",
+            "1.24,14.\n",
+            "0.05,16.0,\n",
+            "1.06,15.8,\n",
+            "2.56,1\n",
+        );
+        let mut cursor = Cursor::new(lines);
+        let res = try_parse(&mut cursor, 8)?;
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].num_rows(), 1);
+        assert_eq!(res[1].num_rows(), 2);
+        assert_eq!(
+            res[0].column(1).as_primitive::<Decimal32Type>().value(0),
+            149
+        );
+        assert_eq!(
+            res[1].column(1).as_primitive::<Decimal32Type>().value(0),
+            160
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn sample_dynon_file_parses_with_batching() -> Result<(), DynonParserError> {
+        let mut cursor = Cursor::new(
+            r#"Session Time,GPS Fix Quality,Number of Satellites,GPS Date & Time,Latitude (deg),Longitude (deg),GPS Altitude (feet),Ground Speed (knots),Ground Track (deg),Mag Var (deg),Cross Track Error (NM),Destination Waypoint ID,Range to Destination (NM),Bearing to Destination (deg),System Time,Pitch (deg),Roll (deg),Magnetic Heading (deg),Indicated Airspeed (knots),Pressure Altitude (ft),Turn Rate (deg/s),Lateral Accel (g),Vertical Accel(g),Angle of Attack (%),Vertical Speed (ft/min),OAT (deg C),True Airspeed (knots),Barometer Setting (inHg),Density Altitude (ft),Wind Direction (deg),Wind Speed (knots),Heading Bug (deg),Altitude Bug (ft),Airspeed Bug (knots),Vertical Speed Bug (ft/min),Course (deg),CDI Source Type,CDI Source Port,CDI Scale (NM),CDI Deflection (%),Glideslope (%),AP Engaged,AP Roll Mode,AP Roll Force,AP Roll Position (steps),AP Roll Slip (bool),AP Pitch Force,AP Pitch Position (steps),AP Pitch Slip (bool),AP Yaw Force,AP Yaw Position,AP Yaw Slip (bool),Transponder Status,Transponder Reply (bool),Transponder Identing (bool),Transponder Code (octal),Oil Pressure (PSI),Oil Temp (deg C),RPM L,RPM R,Manifold Pressure (inHg),Fuel Flow 1 (gal/hr),Fuel Flow 2 (gal/hr),Total Fuel Flow (gal/hr),Fuel Pressure (PSI),Fuel Level L (gal),Fuel Level R (gal),Fuel Remaining (gal),Volts 1,Volts 2,Amps,Hobbs Time,Tach Time,CHT 6 (deg C),EGT 6 (deg C),CHT 5 (deg C),EGT 5 (deg C),CHT 4 (deg C),EGT 4 (deg C),CHT 3 (deg C),EGT 3 (deg C),CHT 2 (deg C),EGT 2 (deg C),CHT 1 (deg C),EGT 1 (deg C),Thermocouple 13 (deg C),Thermocouple 14 (deg C),ELEV POSITION (Sensor V),FLAPS POSITION (Sensor V),GP Input 3,FUEL PRESSURE (PSI),PHEAT CONTACT (V),GP Input 6,GP Input 7,GP Input 8,LEFT LEVEL (gal),RIGHT LEVEL (gal),OIL PRESSURE (PSI),OIL TEMPERATURE (deg C),GP Input 13,Contacts,Percent Power,EGT Leaning State,
+2856.12,2,9,2026-06-21 01:17:19,+47.32740,-122.22526,58,0.1,90.6,-14.9,,,,,01:17:18,+3.1,-0.5,81.6,0.0,+4,-0.0,-0.01,+1.0,,+30,+21,0.0,30.01,+740,,,234,+1100,,,,0,1,,,,,,,,,,,,,,,,,,,0,+80,0,0,29.9,0.0,,0.0,,29.1,34.9,45.6,0.7,,-0.2,3720.7,6349.9,+112,+311,+124,+327,+132,+343,+125,+354,+130,+341,+130,+346,,,+4.995,+4.994,,,+4.995,,,,+29.1,+34.9,+0.0,+79.7,,,,,
+2856.38,2,9,2026-06-21 01:17:19,+47.32740,-122.22526,58,0.1,90.6,-14.9,,,,,01:17:19,+3.1,-0.5,81.7,0.0,+4,-0.0,-0.01,+1.0,,+24,+21,0.0,30.01,+740,,,234,+1100,,,,0,1,,,,,,,,,,,,,,,,,,,0,+80,0,0,29.9,0.0,,0.0,,29.1,35.1,45.6,0.7,,-0.2,3720.7,6349.9,+112,+311,+124,+326,+132,+342,+125,+354,+130,+341,+130,+345,,,+4.995,+4.994,,,+4.995,,,,+29.1,+35.1,+0.0,+79.7,,,,,
+2856.62,2,9,2026-06-21 01:17:19,+47.32740,-122.22525,58,0.0,90.6,-14.9,,,,,01:17:19,+3.1,-0.5,81.7,0.0,+4,-0.0,-0.01,+1.0,,+23,+21,0.0,30.01,+740,,,234,+1100,,,,0,1,,,,,,,,,,,,,,,,,,,0,+80,0,0,29.9,0.0,,0.0,,29.1,35.1,45.6,0.7,,-0.2,3720.7,6349.9,+112,+310,+124,+326,+132,+342,+125,+354,+130,+340,+130,+345,,,+4.995,+4.994,,,+4.995,,,,+29.1,+35.1,+0.0,+79.7,,,,,
+2856.88,2,9,2026-06-21 01:17:19,+47.32740,-122.22525,58,0.0,90.6,-14.9,,,,,01:17:19,+3.1,-0.5,81.7,0.0,+4,-0.0,-0.01,+1.0,,+18,+21,0.0,30.01,+740,,,234,+1100,,,,0,1,,,,,,,,,,,,,,,,,,,0,+80,0,0,29.9,0.0,,0.0,,29.2,35.1,45.6,0.7,,-0.2,3720.7,6349.9,+112,+310,+124,+326,+132,+341,+125,+353,+130,+340,+130,+344,,,+4.995,+4.994,,,+4.995,,,,+29.2,+35.1,+0.0,+79.8,,,,,
+2857.12,2,9,2026-06-21 01:17:20,+47.32740,-122.22525,58,0.0,90.6,-14.9,,,,,01:17:19,+3.1,-0.5,81.7,0.0,+4,-0.0,-0.01,+1.0,,+31,+21,0.0,30.01,+741,,,234,+1100,,,,0,1,,,,,,,,,,,,,,,,,,,0,+80,0,0,29.9,0.0,,0.0,,29.2,35.1,45.6,0.7,,-0.2,3720.7,6349.9,+112,+309,+124,+325,+132,+341,+125,+353,+130,+339,+129,+344,,,+4.995,+4.994,,,+4.995,,,,+29.2,+35.1,+0.0,+79.8,,,,,
+2857.38,2,9,2026-06-21 01:17:20,+47.32740,-122.22525,57,0.1,90.6,-14.9,,,,,01:17:20,+3.1,-0.5,81.7,0.0,+4,-0.0,-0.01,+1.0,,+39,+21,0.0,30.01,+741,,,234,+1100,,,,0,1,,,,,,,,,,,,,,,,,,,0,+80,0,0,29.9,0.0,,0.0,,29.2,35.1,45.6,0.7,,-0.2,3720.7,6349.9,+112,+309,+124,+325,+132,+341,+125,+353,+130,+339,+129,+343,,,+4.995,+4.994,,,+4.995,,,,+29.2,+35.1,+0.0,+79.8,,,,,
+2857.62,2,9,2026-06-21 01:17:20,+47.32740,-122.22525,57,0.0,90.6,-14.9,,,,,01:17:20,+3.1,-0.5,81.7,0.0,+4,-0.0,-0.01,+1.0,,+26,+21,0.0,30.01,+741,,,234,+1100,,,,0,1,,,,,,,,,,,,,,,,,,,0,+80,0,0,29.9,0.0,,0.0,,29.2,35.1,45.6,0.7,,-0.2,3720.7,6349.9,+112,+308,+124,+324,+132,+340,+125,+352,+130,+339,+129,+343,,,+4.995,+4.994,,,+4.995,,,,+29.2,+35.1,+0.0,+79.8,,,,,
+2857.88,2,9,2026-06-21 01:17:20,+47.32740,-122.22525,57,0.1,90.6,-14.9,,,,,01:17:20,+3.1,-0.5,81.7,0.0,+4,-0.0,-0.01,+1.0,,+30,+21,0.0,30.01,+741,,,234,+1100,,,,0,1,,,,,,,,,,,,,,,,,,,0,+80,0,0,29.9,0.0,,0.0,,29.2,35.1,45.6,0.7,,-0.2,3720.7,6349.9,+112,+308,+124,+324,+132,+340,+125,+352,+130,+338,+129,+342,,,+4.995,+4.994,,,+4.995,,,,+29.2,+35.1,+0.0,+79.8,,,,,
+2858.12,2,9,2026-06-21 01:17:21,+47.32740,-122.22525,57,0.1,90.6,-14.9,,,,,01:17:20,+3.1,-0.5,81.7,0.0,+4,-0.0,-0.
+0.06,,,,,,,,,+0.0,,,,,01:29:27,,,,,,,,,,,+23,,,,,,234,,102.0,-500,,0,1,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,45.6,,,,3720.7,6349.9,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,
+0.31,0,0,,,,,,,+0.0,,,,,01:29:27,,,,,,,,,,,+23,,,,,,234,,102.0,-500,,0,1,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,45.6,,,,3720.7,6349.9,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,,
+"#,
+        );
+        let res = try_parse(&mut cursor, 4)?;
+        assert_eq!(res.len(), 2);
+        assert_eq!(res[0].num_rows(), 8);
+        assert_eq!(res[1].num_rows(), 2);
+        Ok(())
+    }
+}
