@@ -365,7 +365,7 @@ mod tests {
         Measurement::VolumeRate(VolumeRateUnit::LiterPerHour),
         56.78913
     )]
-    fn test_conversion(unit_a: Measurement, value_a: f32, unit_b: Measurement, value_b: f32) {
+    fn unit_conversion(unit_a: Measurement, value_a: f32, unit_b: Measurement, value_b: f32) {
         {
             let converted = unit_a.convert(unit_b, value_a);
             assert_ne!(converted, None);
@@ -425,7 +425,7 @@ mod tests {
     #[case(Measurement::Volume(VolumeUnit::Liter))]
     #[case(Measurement::VolumeRate(VolumeRateUnit::GallonPerHour))]
     #[case(Measurement::VolumeRate(VolumeRateUnit::LiterPerHour))]
-    fn test_unit_parsing_round_trip(m: Measurement) {
+    fn unit_parsing_round_trip(m: Measurement) {
         let unit_str = m.as_str();
         let m_parsed = unit_str.parse::<Measurement>();
         assert!(m_parsed.is_ok());
