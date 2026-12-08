@@ -149,8 +149,8 @@ fn field_from_header(field_header: &str) -> FieldKind {
         ColumnKind::Parsed(column_spec) => (column_spec.data_type, column_spec.unit),
     };
     let mut field = Field::new(field_name, data_type, field_name != SESSION_TIME);
-    if unit_str.is_some() {
-        field.metadata_mut().insert(RAW_UNIT_KEY, unit_str.unwrap());
+    if let Some(raw_unit_str) = unit_str {
+        field.metadata_mut().insert(RAW_UNIT_KEY, raw_unit_str);
     }
     if opt_unit.is_some() && unit_str.is_some() {
         warn!(
