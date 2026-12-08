@@ -130,6 +130,22 @@ struct ColumnSpec {
     unit: Option<Measurement>,
 }
 
+impl ColumnSpec {
+    fn new(data_type: DataType) -> Self {
+        ColumnSpec {
+            data_type,
+            unit: None,
+        }
+    }
+
+    fn new_with_unit(data_type: DataType, unit: Measurement) -> Self {
+        ColumnSpec {
+            data_type,
+            unit: Some(unit),
+        }
+    }
+}
+
 enum UnitKind {
     Unit(Measurement),
     NoUnit,
@@ -209,89 +225,72 @@ fn parse_unit_str(unit_str: &str) -> UnitKind {
     }
 }
 
-fn classify_column(field_name: &str) -> ColumnKind {
-    fn classify_column_by_pattern(field_name: &str) -> ColumnKind {
-        static SKIP_REGEXES: LazyLock<RegexSet> = LazyLock::new(|| {
-            RegexSet::new(vec![
-                r"^CDI.+$",
-                r"^Transponder.+$",
-                r"^Thermocouple.+$",
-                r"^GP Input.+$",
-                r"^(LEFT|RIGHT) LEVEL$",
-                r"^OIL (PRESSURE|TEMPERATURE)$",
-            ])
-            .unwrap()
-        });
+fn classify_column_by_pattern(field_name: &str) -> ColumnKind {
+    static SKIP_REGEXES: LazyLock<RegexSet> = LazyLock::new(|| {
+        RegexSet::new(vec![
+            r"^CDI.+$",
+            r"^Transponder.+$",
+            r"^Thermocouple.+$",
+            r"^GP Input.+$",
+            r"^(LEFT|RIGHT) LEVEL$",
+            r"^OIL (PRESSURE|TEMPERATURE)$",
+        ])
+        .unwrap()
+    });
 
-        static COLUMN_REGEXES: LazyLock<Vec<(Regex, ColumnSpec)>> = LazyLock::new(|| {
-            vec![
-                (
-                    Regex::new(r"^AP (Roll|Pitch|Yaw) (Force|Position)$").unwrap(),
-                    ColumnSpec {
-                        data_type: DataType::Int16,
-                        unit: None,
-                    },
+    static COLUMN_REGEXES: LazyLock<Vec<(Regex, ColumnSpec)>> = LazyLock::new(|| {
+        vec![
+            (
+                Regex::new(r"^AP (Roll|Pitch|Yaw) (Force|Position)$").unwrap(),
+                ColumnSpec::new(DataType::Int16),
+            ),
+            (
+                Regex::new(r"^AP (Roll|Pitch|Yaw) Slip$").unwrap(),
+                ColumnSpec::new(DataType::UInt8),
+            ),
+            (
+                Regex::new(r"^RPM [LR]$").unwrap(),
+                ColumnSpec::new_with_unit(
+                    DataType::UInt16,
+                    Measurement::AngularVelocity(AngularVelocityUnit::RevolutionPerMinute),
                 ),
-                (
-                    Regex::new(r"^AP (Roll|Pitch|Yaw) Slip$").unwrap(),
-                    ColumnSpec {
-                        data_type: DataType::UInt8,
-                        unit: None,
-                    },
+            ),
+            (
+                Regex::new(r"^(Total )?Fuel Flow( \d+)?$").unwrap(),
+                ColumnSpec::new(SINGLE_DECIMAL_TYPE),
+            ),
+            (
+                Regex::new(r"^Fuel Level [LR]$").unwrap(),
+                ColumnSpec::new(SINGLE_DECIMAL_TYPE),
+            ),
+            (
+                Regex::new(r"^Volts \d+$").unwrap(),
+                ColumnSpec::new_with_unit(
+                    SINGLE_DECIMAL_TYPE,
+                    Measurement::ElectricPotential(ElectricPotentialUnit::Volt),
                 ),
-                (
-                    Regex::new(r"^RPM [LR]$").unwrap(),
-                    ColumnSpec {
-                        data_type: DataType::UInt16,
-                        unit: Some(Measurement::AngularVelocity(
-                            AngularVelocityUnit::RevolutionPerMinute,
-                        )),
-                    },
-                ),
-                (
-                    Regex::new(r"^(Total )?Fuel Flow( \d+)?$").unwrap(),
-                    ColumnSpec {
-                        data_type: SINGLE_DECIMAL_TYPE,
-                        unit: None,
-                    },
-                ),
-                (
-                    Regex::new(r"^Fuel Level [LR]$").unwrap(),
-                    ColumnSpec {
-                        data_type: SINGLE_DECIMAL_TYPE,
-                        unit: None,
-                    },
-                ),
-                (
-                    Regex::new(r"^Volts \d+$").unwrap(),
-                    ColumnSpec {
-                        data_type: SINGLE_DECIMAL_TYPE,
-                        unit: Some(Measurement::ElectricPotential(ElectricPotentialUnit::Volt)),
-                    },
-                ),
-                (
-                    Regex::new(r"^(CHT|EGT) \d+$").unwrap(),
-                    ColumnSpec {
-                        data_type: DataType::Int16,
-                        unit: None,
-                    },
-                ),
-            ]
-        });
+            ),
+            (
+                Regex::new(r"^(CHT|EGT) \d+$").unwrap(),
+                ColumnSpec::new(DataType::Int16),
+            ),
+        ]
+    });
 
-        if SKIP_REGEXES.is_match(field_name) {
-            return ColumnKind::Skipped;
-        }
-        let Some(column_spec) = COLUMN_REGEXES
-            .iter()
-            .find(|(re, _)| re.is_match(field_name))
-            .map(|(_, cs)| cs)
-        else {
-            return ColumnKind::Unknown;
-        };
-        ColumnKind::Parsed(column_spec.clone())
+    if SKIP_REGEXES.is_match(field_name) {
+        return ColumnKind::Skipped;
     }
+    let Some(column_spec) = COLUMN_REGEXES
+        .iter()
+        .find(|(re, _)| re.is_match(field_name))
+        .map(|(_, cs)| cs)
+    else {
+        return ColumnKind::Unknown;
+    };
+    ColumnKind::Parsed(column_spec.clone())
+}
 
+fn classify_column(field_name: &str) -> ColumnKind {
     match field_name {
         "GPS Fix Quality"
         | "Number of Satellites"
@@ -318,63 +317,41 @@ fn classify_column(field_name: &str) -> ColumnKind {
         | "FUEL PRESSURE"
         | "Contacts"
         | "EGT Leaning State" => ColumnKind::Skipped,
-        SESSION_TIME => ColumnKind::Parsed(ColumnSpec {
-            data_type: DOUBLE_DECIMAL_TYPE,
-            unit: Some(Measurement::Time(TimeUnit::Second)),
-        }),
-        "Lateral Accel" => ColumnKind::Parsed(ColumnSpec {
-            data_type: DOUBLE_DECIMAL_TYPE,
-            unit: None,
-        }),
-        "Latitude" | "Longitude" => ColumnKind::Parsed(ColumnSpec {
-            data_type: LAT_LONG_TYPE,
-            unit: None,
-        }),
-        "GPS Altitude" | "Pressure Altitude" => ColumnKind::Parsed(ColumnSpec {
-            data_type: DataType::Int32,
-            unit: None,
-        }),
+        SESSION_TIME => ColumnKind::Parsed(ColumnSpec::new_with_unit(
+            DOUBLE_DECIMAL_TYPE,
+            Measurement::Time(TimeUnit::Second),
+        )),
+        "Lateral Accel" => ColumnKind::Parsed(ColumnSpec::new(DOUBLE_DECIMAL_TYPE)),
+        "Latitude" | "Longitude" => ColumnKind::Parsed(ColumnSpec::new(LAT_LONG_TYPE)),
+        "GPS Altitude" | "Pressure Altitude" => {
+            ColumnKind::Parsed(ColumnSpec::new(DataType::Int32))
+        }
         "Ground Speed" | "Indicated Airspeed" | "True Airspeed" | "Turn Rate"
-        | "Vertical Speed" => ColumnKind::Parsed(ColumnSpec {
-            data_type: RATE_TYPE,
-            unit: None,
-        }),
+        | "Vertical Speed" => ColumnKind::Parsed(ColumnSpec::new(RATE_TYPE)),
         "Ground Track" | "Magnetic Heading" | "Mag Var" | "Pitch" | "Roll" => {
-            ColumnKind::Parsed(ColumnSpec {
-                data_type: ANGLE_TYPE,
-                unit: None,
-            })
+            ColumnKind::Parsed(ColumnSpec::new(ANGLE_TYPE))
         }
         "Vertical Accel" | "Manifold Pressure" | "Fuel Pressure" | "Fuel Remaining" => {
-            ColumnKind::Parsed(ColumnSpec {
-                data_type: SINGLE_DECIMAL_TYPE,
-                unit: None,
-            })
+            ColumnKind::Parsed(ColumnSpec::new(SINGLE_DECIMAL_TYPE))
         }
-        "Amps" => ColumnKind::Parsed(ColumnSpec {
-            data_type: SINGLE_DECIMAL_TYPE,
-            unit: Some(Measurement::ElectricCurrent(ElectricCurrentUnit::Ampere)),
-        }),
-        "Hobbs Time" | "Tach Time" => ColumnKind::Parsed(ColumnSpec {
-            data_type: SINGLE_DECIMAL_TYPE,
-            unit: Some(Measurement::Time(TimeUnit::Hour)),
-        }),
-        "AP Engaged" | "AP Roll Mode" => ColumnKind::Parsed(ColumnSpec {
-            data_type: DataType::UInt8,
-            unit: None,
-        }),
-        "Oil Pressure" | "Oil Temp" => ColumnKind::Parsed(ColumnSpec {
-            data_type: DataType::Int16,
-            unit: None,
-        }),
-        "Percent Power" => ColumnKind::Parsed(ColumnSpec {
-            data_type: DataType::UInt8,
-            unit: Some(Measurement::Ratio(RatioUnit::Percent)),
-        }),
-        "GPS Date & Time" => ColumnKind::Parsed(ColumnSpec {
-            data_type: DataType::Timestamp(arrow::datatypes::TimeUnit::Second, Some("UTC".into())),
-            unit: None,
-        }),
+        "Amps" => ColumnKind::Parsed(ColumnSpec::new_with_unit(
+            SINGLE_DECIMAL_TYPE,
+            Measurement::ElectricCurrent(ElectricCurrentUnit::Ampere),
+        )),
+        "Hobbs Time" | "Tach Time" => ColumnKind::Parsed(ColumnSpec::new_with_unit(
+            SINGLE_DECIMAL_TYPE,
+            Measurement::Time(TimeUnit::Hour),
+        )),
+        "AP Engaged" | "AP Roll Mode" => ColumnKind::Parsed(ColumnSpec::new(DataType::UInt8)),
+        "Oil Pressure" | "Oil Temp" => ColumnKind::Parsed(ColumnSpec::new(DataType::Int16)),
+        "Percent Power" => ColumnKind::Parsed(ColumnSpec::new_with_unit(
+            DataType::UInt8,
+            Measurement::Ratio(RatioUnit::Percent),
+        )),
+        "GPS Date & Time" => ColumnKind::Parsed(ColumnSpec::new(DataType::Timestamp(
+            arrow::datatypes::TimeUnit::Second,
+            Some("UTC".into()),
+        ))),
         _ => classify_column_by_pattern(field_name),
     }
 }
