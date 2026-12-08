@@ -132,14 +132,14 @@ struct ColumnSpec {
 
 impl ColumnSpec {
     fn new(data_type: DataType) -> Self {
-        ColumnSpec {
+        Self {
             data_type,
             unit: None,
         }
     }
 
     fn new_with_unit(data_type: DataType, unit: Measurement) -> Self {
-        ColumnSpec {
+        Self {
             data_type,
             unit: Some(unit),
         }
@@ -385,7 +385,7 @@ impl SessionBuilder {
             .with_batch_size(batch_size)
             .with_projection(header.fields_to_parse.clone())
             .build_decoder();
-        SessionBuilder {
+        Self {
             decoder,
             chunks: Vec::new(),
             sessions: Vec::new(),
