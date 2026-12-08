@@ -152,18 +152,20 @@ fn field_from_header(field_header: &str) -> FieldKind {
     if let Some(raw_unit_str) = unit_str {
         field.metadata_mut().insert(RAW_UNIT_KEY, raw_unit_str);
     }
-    if opt_unit.is_some() && unit_str.is_some() {
-        warn!(
-            "Inferred unit {:?} and explicit unit {:?} both provided, will use provided unit",
-            opt_unit, unit_str
-        );
-    }
     let unit: Option<Measurement> = match unit_str {
-        Some(unit_str) => match parse_unit_str(unit_str) {
-            UnitKind::Unit(unit) => Some(unit),
-            UnitKind::NoUnit => None,
-            UnitKind::UnknownUnit => return FieldKind::UnknownUnit(field),
-        },
+        Some(unit_str) => {
+            if opt_unit.is_some() {
+                warn!(
+                    "Inferred unit {:?} and explicit unit {:?} both provided, will attempt to use provided unit",
+                    opt_unit, unit_str
+                );
+            }
+            match parse_unit_str(unit_str) {
+                UnitKind::Unit(unit) => Some(unit),
+                UnitKind::NoUnit => None,
+                UnitKind::UnknownUnit => return FieldKind::UnknownUnit(field),
+            }
+        }
         None => opt_unit,
     };
     if let Some(unit) = unit {
