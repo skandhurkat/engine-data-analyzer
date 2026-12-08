@@ -16,7 +16,7 @@ pub enum DynonParserError {
     #[error("I/O error reading input")]
     Io(#[from] std::io::Error),
 
-    #[error("not a Dynon file: expected first column \"Session Time\", found {found:?}")]
+    #[error("not a Dynon file: expected first column \"{SESSION_TIME}\", found {found:?}")]
     NotDynon { found: String },
 
     #[error("Could not read header from file")]
@@ -83,7 +83,9 @@ fn parse_header(file_buf: &mut impl BufRead) -> Result<Header, DynonParserError>
     let mut fields_to_parse: Vec<usize> = Vec::new();
 
     let mut schema_builder = SchemaBuilder::new();
-    schema_builder.metadata_mut().insert("vendor", DYNON_VENDOR);
+    schema_builder
+        .metadata_mut()
+        .insert(VENDOR_KEY, DYNON_VENDOR);
     for (i, f) in fields.enumerate() {
         if i == 0 && f != SESSION_TIME {
             return Err(DynonParserError::NotDynon {
