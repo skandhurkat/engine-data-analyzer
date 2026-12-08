@@ -33,6 +33,9 @@ pub enum DynonParserError {
     Arrow(#[from] arrow::error::ArrowError),
 }
 
+pub const SESSION_TIME: &str = "Session Time";
+pub const DYNON_VENDOR: &str = "Dynon";
+
 pub fn parse_as_dynon(reader: &mut impl BufRead) -> Result<Vec<RecordBatch>, DynonParserError> {
     // Batch 16k rows for reading at a time.
     const BATCH_SIZE: usize = 16 * 1024;
@@ -80,9 +83,9 @@ fn parse_header(file_buf: &mut impl BufRead) -> Result<Header, DynonParserError>
     let mut fields_to_parse: Vec<usize> = Vec::new();
 
     let mut schema_builder = SchemaBuilder::new();
-    schema_builder.metadata_mut().insert("vendor", "Dynon");
+    schema_builder.metadata_mut().insert("vendor", DYNON_VENDOR);
     for (i, f) in fields.enumerate() {
-        if i == 0 && f != "Session Time" {
+        if i == 0 && f != SESSION_TIME {
             return Err(DynonParserError::NotDynon {
                 found: f.chars().take(40).collect(),
             });
@@ -95,7 +98,7 @@ fn parse_header(file_buf: &mut impl BufRead) -> Result<Header, DynonParserError>
             FieldKind::UnknownUnit(f) => {
                 warn!(
                     "Could not parse unit {:?} for {}",
-                    f.metadata().get("unit_raw"),
+                    f.metadata().get(RAW_UNIT_KEY),
                     f.name()
                 );
                 f
@@ -145,7 +148,10 @@ fn field_from_header(field_header: &str) -> FieldKind {
         ColumnKind::Skipped => return FieldKind::Skipped,
         ColumnKind::Parsed(column_spec) => (column_spec.data_type, column_spec.unit),
     };
-    let mut field = Field::new(field_name, data_type, field_name != "Session Time");
+    let mut field = Field::new(field_name, data_type, field_name != SESSION_TIME);
+    if unit_str.is_some() {
+        field.metadata_mut().insert(RAW_UNIT_KEY, unit_str.unwrap());
+    }
     if opt_unit.is_some() && unit_str.is_some() {
         warn!(
             "Inferred unit {:?} and explicit unit {:?} both provided, will use provided unit",
@@ -156,15 +162,12 @@ fn field_from_header(field_header: &str) -> FieldKind {
         Some(unit_str) => match parse_unit_str(unit_str) {
             UnitKind::Unit(unit) => Some(unit),
             UnitKind::NoUnit => None,
-            UnitKind::UnknownUnit => {
-                field.metadata_mut().insert("unit_raw", unit_str);
-                return FieldKind::UnknownUnit(field);
-            }
+            UnitKind::UnknownUnit => return FieldKind::UnknownUnit(field),
         },
         None => opt_unit,
     };
     if let Some(unit) = unit {
-        field.metadata_mut().insert("unit", unit.as_str());
+        field.metadata_mut().insert(UNIT_KEY, unit.as_str());
     }
     FieldKind::Parsed(field)
 }
@@ -311,7 +314,7 @@ fn classify_column(field_name: &str) -> ColumnKind {
         | "FUEL PRESSURE"
         | "Contacts"
         | "EGT Leaning State" => ColumnKind::Skipped,
-        "Session Time" => ColumnKind::Parsed(ColumnSpec {
+        SESSION_TIME => ColumnKind::Parsed(ColumnSpec {
             data_type: DOUBLE_DECIMAL_TYPE,
             unit: Some(Measurement::Time(TimeUnit::Second)),
         }),
@@ -525,10 +528,10 @@ mod tests {
                 .iter()
                 .map(|f| f.name())
                 .collect::<Vec<&String>>(),
-            vec!["Session Time", "Latitude"]
+            vec![SESSION_TIME, "Latitude"]
         );
         assert_eq!(
-            res.column_by_name("Session Time")
+            res.column_by_name(SESSION_TIME)
                 .unwrap()
                 .as_primitive::<Decimal32Type>()
                 .iter()
