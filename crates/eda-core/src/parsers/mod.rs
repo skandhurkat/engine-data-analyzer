@@ -1,7 +1,7 @@
 mod dynon;
 
 pub use dynon::DynonParserError;
-use dynon::try_parse_dynon;
+use dynon::parse_as_dynon;
 
 use arrow::record_batch::RecordBatch;
 use log::trace;
@@ -13,7 +13,7 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum ParserError {
     #[error(transparent)]
-    DynonParserError(#[from] dynon::DynonParserError),
+    Dynon(#[from] dynon::DynonParserError),
     #[error("Unrecognized file extension {0:?}")]
     UnrecognizedExtension(String),
     #[error("No file name extension detected")]
@@ -23,7 +23,7 @@ pub enum ParserError {
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error("Failed to open file {path}")]
-    OpenError {
+    Open {
         path: PathBuf,
         #[source]
         source: std::io::Error,
@@ -37,16 +37,14 @@ pub fn try_parse(file_path: impl AsRef<Path>) -> Result<Vec<RecordBatch>, Parser
         .and_then(|e| e.to_str())
         .ok_or(ParserError::NoFileExtension)?
         .to_ascii_lowercase();
-
+    let file = File::open(path).map_err(|source| ParserError::Open {
+        path: path.to_path_buf(),
+        source,
+    })?;
     match ext.as_str() {
         "csv" => {
             trace!("Trying to parse CSV file {:?}", path);
-            try_parse_csv(BufReader::new(File::open(path).map_err(|err| {
-                ParserError::OpenError {
-                    path: path.to_path_buf(),
-                    source: err,
-                }
-            })?))
+            try_parse_csv(BufReader::new(file))
         }
         "jpi" => todo!("JPI parser"),
         other => Err(ParserError::UnrecognizedExtension(other.to_owned())),
@@ -54,7 +52,7 @@ pub fn try_parse(file_path: impl AsRef<Path>) -> Result<Vec<RecordBatch>, Parser
 }
 
 fn try_parse_csv<R: BufRead + Seek>(mut reader: R) -> Result<Vec<RecordBatch>, ParserError> {
-    match try_parse_dynon(&mut reader) {
+    match parse_as_dynon(&mut reader) {
         Ok(batches) => return Ok(batches),
         Err(err @ DynonParserError::NotDynon { .. }) => {
             trace!("{err}; trying next parser");

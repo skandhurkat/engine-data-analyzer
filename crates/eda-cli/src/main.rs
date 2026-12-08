@@ -1,5 +1,6 @@
 use clap::Parser;
 use eda_core::parsers::try_parse;
+use std::error::Error;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -21,11 +22,10 @@ fn main() -> ExitCode {
 
     println!("Reading {}", file_path.display());
 
-    let res = try_parse(file_path);
-    match res {
+    match try_parse(file_path) {
         Ok(record_batches) => {
             println!(
-                "Detected {:?} frames, total rows: {:?}",
+                "Detected {} frames, total rows: {}",
                 record_batches.len(),
                 record_batches.iter().map(|rb| rb.num_rows()).sum::<usize>()
             );
@@ -33,10 +33,8 @@ fn main() -> ExitCode {
         }
         Err(e) => {
             eprintln!("error: {e}");
-            let mut source = std::error::Error::source(&e);
-            while let Some(s) = source {
-                eprintln!("  caused by: {s}");
-                source = s.source();
+            for cause in std::iter::successors(e.source(), |&s| s.source()) {
+                eprintln!("  caused by: {cause}");
             }
             ExitCode::FAILURE
         }

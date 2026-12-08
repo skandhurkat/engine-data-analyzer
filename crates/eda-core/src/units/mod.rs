@@ -1,6 +1,7 @@
 use std::fmt;
 use std::str::FromStr;
-use uom::si::f32::*;
+use thiserror::Error;
+use uom::si::f64::*;
 
 unit! {
 system: uom::si;
@@ -8,6 +9,14 @@ quantity: uom::si::volume_rate;
 @gallon_per_hour: 3.785_412_E-3 / 3.60_E3, 0.; "gal/h", "gallon per hour", "gallons per hour";
 @liter_per_hour: 1_E-3 / 3.60_E3, 0.; "L/h", "liter per hour", "liters per hour";
 }
+
+#[derive(Debug, Error)]
+#[error("unknown unit {0:?}")]
+pub struct ParseUnitError(String);
+
+#[derive(Debug, Error)]
+#[error("Cannot convert between {0:?} and {1:?}")]
+pub struct ConversionError(Measurement, Measurement);
 
 macro_rules! define_units {
     (
@@ -19,7 +28,7 @@ macro_rules! define_units {
         }
     ) => {
         $(#[$enum_meta])*
-        #[derive(Debug, PartialEq, Clone, Copy)]
+        #[derive(Debug, PartialEq, Clone, Copy, Eq, Hash)]
         pub enum $enum {
             $(
                 $variant,
@@ -27,7 +36,7 @@ macro_rules! define_units {
         }
 
         impl $enum {
-            fn to_quantity(self, val: f32) -> $quantity {
+            fn to_quantity(self, val: f64) -> $quantity {
                 match self {
                     $(
                         Self::$variant => <$quantity>::new::<$unit>(val),
@@ -35,7 +44,7 @@ macro_rules! define_units {
                 }
             }
 
-            fn convert_from(self, val: $quantity) -> f32 {
+            fn convert_from(self, val: $quantity) -> f64 {
                 match self {
                     $(
                         Self::$variant => val.get::<$unit>(),
@@ -43,7 +52,7 @@ macro_rules! define_units {
                 }
             }
 
-            pub fn convert(self, to_unit: Self, val: f32) -> f32 {
+            pub fn convert(self, to_unit: Self, val: f64) -> f64 {
                 if self == to_unit {
                     return val;
                 }
@@ -66,13 +75,13 @@ macro_rules! define_units {
         }
 
         impl FromStr for $enum {
-            type Err = String;
+            type Err = ParseUnitError;
             fn from_str(s: &str) -> Result<Self, Self::Err> {
                 match s {
                     $(
                         $symbol => Ok(Self::$variant),
                     )*
-                    _ => Err(format!("Unknown unit {s}"))
+                    _ => Err(ParseUnitError(s.to_string()))
                 }
             }
         }
@@ -180,7 +189,7 @@ macro_rules! measurement {
             $variant:ident($unit_type:ty)
         ),* $(,)?
     ) => {
-        #[derive(Debug, PartialEq, Clone, Copy)]
+        #[derive(Debug, PartialEq, Clone, Copy, Eq, Hash)]
         pub enum Measurement {
             $(
                 $variant($unit_type),
@@ -191,17 +200,17 @@ macro_rules! measurement {
             pub fn convert(
                 self,
                 to: Self,
-                value: f32,
-            ) -> Option<f32> {
+                value: f64,
+            ) -> Result<f64, ConversionError> {
                 match (self, to) {
                     $(
                         (
                             Self::$variant(from),
                             Self::$variant(to),
-                        ) => Some(from.convert(to, value)),
+                        ) => Ok(from.convert(to, value)),
                     )*
 
-                    _ => None,
+                    _ => Err(ConversionError(self, to)),
                 }
             }
 
@@ -221,14 +230,14 @@ macro_rules! measurement {
         }
 
         impl FromStr for Measurement {
-            type Err = String;
+            type Err = ParseUnitError;
             fn from_str(s: &str) -> Result<Measurement, Self::Err> {
                 $(
                     if let Ok(unit) = s.parse::<$unit_type>() {
                         return Ok(Self::$variant(unit))
                     }
                 )*
-                Err(format!("Could not parse unit {s}"))
+                Err(ParseUnitError(s.to_string()))
             }
         }
     };
@@ -253,7 +262,7 @@ measurement! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use float_cmp::{F32Margin, assert_approx_eq};
+    use float_cmp::{F64Margin, assert_approx_eq};
     use sif::parameterized;
 
     #[parameterized]
@@ -267,7 +276,7 @@ mod tests {
         Measurement::Acceleration(AccelerationUnit::StandardGravity),
         1.5,
         Measurement::Acceleration(AccelerationUnit::MeterPerSecondSquare),
-        14.70998
+        14.7099_8
     )]
     #[case(
         Measurement::Angle(AngleUnit::Degree),
@@ -291,31 +300,31 @@ mod tests {
         Measurement::Length(LengthUnit::Kilometer),
         1.5,
         Measurement::Length(LengthUnit::NauticalMile),
-        0.8099352
+        0.8099_4
     )]
     #[case(
         Measurement::Length(LengthUnit::StatuteMile),
         3.5,
         Measurement::Length(LengthUnit::NauticalMile),
-        3.041417
+        3.0414_2
     )]
     #[case(
         Measurement::Pressure(PressureUnit::HectoPascal),
-        1013.2499,
+        1013.2499_2,
         Measurement::Pressure(PressureUnit::InchOfMercury),
-        29.92125
+        29.9212_5
     )]
     #[case(
         Measurement::Ratio(RatioUnit::Ratio),
-        0.284738,
+        0.2847_4,
         Measurement::Ratio(RatioUnit::Percent),
-        28.4738
+        28.474
     )]
     #[case(
         Measurement::Temperature(TemperatureUnit::DegreeCelsius),
         37.0,
         Measurement::Temperature(TemperatureUnit::DegreeFahrenheit),
-        98.59995
+        98.5999_9
     )]
     #[case(
         Measurement::Time(TimeUnit::MilliSecond),
@@ -337,9 +346,9 @@ mod tests {
     )]
     #[case(
         Measurement::Velocity(VelocityUnit::FootPerMinute),
-        1800.0,
+        1799.9995_9,
         Measurement::Velocity(VelocityUnit::Knot),
-        17.774513
+        17.7745_1
     )]
     #[case(
         Measurement::Velocity(VelocityUnit::FootPerMinute),
@@ -365,15 +374,14 @@ mod tests {
         Measurement::VolumeRate(VolumeRateUnit::LiterPerHour),
         56.78913
     )]
-    fn unit_conversion(unit_a: Measurement, value_a: f32, unit_b: Measurement, value_b: f32) {
+    fn unit_conversion(unit_a: Measurement, value_a: f64, unit_b: Measurement, value_b: f64) {
         {
             let converted = unit_a.convert(unit_b, value_a);
-            assert_ne!(converted, None);
             assert_approx_eq!(
-                f32,
-                converted.unwrap(),
+                f64,
+                converted.expect("Conversion error"),
                 value_b,
-                F32Margin {
+                F64Margin {
                     epsilon: 0.0000_1,
                     ulps: 2
                 }
@@ -381,12 +389,11 @@ mod tests {
         }
         {
             let converted = unit_b.convert(unit_a, value_b);
-            assert_ne!(converted, None);
             assert_approx_eq!(
-                f32,
-                converted.unwrap(),
+                f64,
+                converted.expect("Conversion error"),
                 value_a,
-                F32Margin {
+                F64Margin {
                     epsilon: 0.0000_1,
                     ulps: 2
                 }
