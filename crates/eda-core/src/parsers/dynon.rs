@@ -119,10 +119,10 @@ fn parse_header(file_buf: &mut impl BufRead) -> Result<Header, DynonParserError>
     })
 }
 
-enum ColumnKind {
-    Parsed(DataType),
-    Skipped,
-    Unknown,
+#[derive(Clone)]
+struct ColumnSpec {
+    data_type: DataType,
+    unit: Option<Measurement>,
 }
 
 enum UnitKind {
@@ -131,15 +131,27 @@ enum UnitKind {
     UnknownUnit,
 }
 
+enum ColumnKind {
+    Parsed(ColumnSpec),
+    Skipped,
+    Unknown,
+}
+
 fn field_from_header(field_header: &str) -> FieldKind {
     trace!("Parsing {field_header}");
     let (field_name, unit_str) = split_name_and_unit(field_header);
-    let data_type = match classify_column(field_name) {
+    let (data_type, opt_unit) = match classify_column(field_name) {
         ColumnKind::Unknown => return FieldKind::Unknown,
         ColumnKind::Skipped => return FieldKind::Skipped,
-        ColumnKind::Parsed(data_type) => data_type,
+        ColumnKind::Parsed(column_spec) => (column_spec.data_type, column_spec.unit),
     };
     let mut field = Field::new(field_name, data_type, field_name != "Session Time");
+    if opt_unit.is_some() && unit_str.is_some() {
+        warn!(
+            "Inferred unit {:?} and explicit unit {:?} both provided, will use provided unit",
+            opt_unit, unit_str
+        );
+    }
     let unit: Option<Measurement> = match unit_str {
         Some(unit_str) => match parse_unit_str(unit_str) {
             UnitKind::Unit(unit) => Some(unit),
@@ -149,7 +161,7 @@ fn field_from_header(field_header: &str) -> FieldKind {
                 return FieldKind::UnknownUnit(field);
             }
         },
-        None => infer_implicit_unit_for_field(field_name),
+        None => opt_unit,
     };
     if let Some(unit) = unit {
         field.metadata_mut().insert("unit", unit.as_str());
@@ -190,56 +202,6 @@ fn parse_unit_str(unit_str: &str) -> UnitKind {
     }
 }
 
-fn column_by_pattern(field_name: &str) -> Option<(DataType, Option<Measurement>)> {
-    type DataTypeAndUnit = (DataType, Option<Measurement>);
-    static COLUMN_REGEXES: LazyLock<Vec<(Regex, DataTypeAndUnit)>> = LazyLock::new(|| {
-        vec![
-            (
-                Regex::new(r"^AP (Roll|Pitch|Yaw) (Force|Position)$").unwrap(),
-                (DataType::Int16, None),
-            ),
-            (
-                Regex::new(r"^AP (Roll|Pitch|Yaw) Slip$").unwrap(),
-                (DataType::UInt8, None),
-            ),
-            (
-                Regex::new(r"^RPM [LR]$").unwrap(),
-                (
-                    DataType::UInt16,
-                    Some(Measurement::AngularVelocity(
-                        AngularVelocityUnit::RevolutionPerMinute,
-                    )),
-                ),
-            ),
-            (
-                Regex::new(r"^(Total )?Fuel Flow( \d+)?$").unwrap(),
-                (SINGLE_DECIMAL_TYPE, None),
-            ),
-            (
-                Regex::new(r"^Fuel Level [LR]$").unwrap(),
-                (SINGLE_DECIMAL_TYPE, None),
-            ),
-            (
-                Regex::new(r"^Volts \d+$").unwrap(),
-                (
-                    SINGLE_DECIMAL_TYPE,
-                    Some(Measurement::ElectricPotential(ElectricPotentialUnit::Volt)),
-                ),
-            ),
-            (
-                Regex::new(r"^(CHT|EGT) \d+$").unwrap(),
-                (DataType::Int16, None),
-            ),
-        ]
-    });
-
-    COLUMN_REGEXES
-        .iter()
-        .find(|(re, _)| re.is_match(field_name))
-        .map(|(_, c)| c)
-        .cloned()
-}
-
 fn classify_column(field_name: &str) -> ColumnKind {
     fn classify_column_by_pattern(field_name: &str) -> ColumnKind {
         static SKIP_REGEXES: LazyLock<RegexSet> = LazyLock::new(|| {
@@ -254,13 +216,73 @@ fn classify_column(field_name: &str) -> ColumnKind {
             .unwrap()
         });
 
+        static COLUMN_REGEXES: LazyLock<Vec<(Regex, ColumnSpec)>> = LazyLock::new(|| {
+            vec![
+                (
+                    Regex::new(r"^AP (Roll|Pitch|Yaw) (Force|Position)$").unwrap(),
+                    ColumnSpec {
+                        data_type: DataType::Int16,
+                        unit: None,
+                    },
+                ),
+                (
+                    Regex::new(r"^AP (Roll|Pitch|Yaw) Slip$").unwrap(),
+                    ColumnSpec {
+                        data_type: DataType::UInt8,
+                        unit: None,
+                    },
+                ),
+                (
+                    Regex::new(r"^RPM [LR]$").unwrap(),
+                    ColumnSpec {
+                        data_type: DataType::UInt16,
+                        unit: Some(Measurement::AngularVelocity(
+                            AngularVelocityUnit::RevolutionPerMinute,
+                        )),
+                    },
+                ),
+                (
+                    Regex::new(r"^(Total )?Fuel Flow( \d+)?$").unwrap(),
+                    ColumnSpec {
+                        data_type: SINGLE_DECIMAL_TYPE,
+                        unit: None,
+                    },
+                ),
+                (
+                    Regex::new(r"^Fuel Level [LR]$").unwrap(),
+                    ColumnSpec {
+                        data_type: SINGLE_DECIMAL_TYPE,
+                        unit: None,
+                    },
+                ),
+                (
+                    Regex::new(r"^Volts \d+$").unwrap(),
+                    ColumnSpec {
+                        data_type: SINGLE_DECIMAL_TYPE,
+                        unit: Some(Measurement::ElectricPotential(ElectricPotentialUnit::Volt)),
+                    },
+                ),
+                (
+                    Regex::new(r"^(CHT|EGT) \d+$").unwrap(),
+                    ColumnSpec {
+                        data_type: DataType::Int16,
+                        unit: None,
+                    },
+                ),
+            ]
+        });
+
         if SKIP_REGEXES.is_match(field_name) {
             return ColumnKind::Skipped;
         }
-        let Some((data_type, _)) = column_by_pattern(field_name) else {
+        let Some(column_spec) = COLUMN_REGEXES
+            .iter()
+            .find(|(re, _)| re.is_match(field_name))
+            .map(|(_, cs)| cs)
+        else {
             return ColumnKind::Unknown;
         };
-        ColumnKind::Parsed(data_type)
+        ColumnKind::Parsed(column_spec.clone())
     }
 
     match field_name {
@@ -289,36 +311,64 @@ fn classify_column(field_name: &str) -> ColumnKind {
         | "FUEL PRESSURE"
         | "Contacts"
         | "EGT Leaning State" => ColumnKind::Skipped,
-        "Session Time" | "Lateral Accel" => ColumnKind::Parsed(DOUBLE_DECIMAL_TYPE),
-        "Latitude" | "Longitude" => ColumnKind::Parsed(LAT_LONG_TYPE),
-        "GPS Altitude" | "Pressure Altitude" => ColumnKind::Parsed(DataType::Int32),
+        "Session Time" => ColumnKind::Parsed(ColumnSpec {
+            data_type: DOUBLE_DECIMAL_TYPE,
+            unit: Some(Measurement::Time(TimeUnit::Second)),
+        }),
+        "Lateral Accel" => ColumnKind::Parsed(ColumnSpec {
+            data_type: DOUBLE_DECIMAL_TYPE,
+            unit: None,
+        }),
+        "Latitude" | "Longitude" => ColumnKind::Parsed(ColumnSpec {
+            data_type: LAT_LONG_TYPE,
+            unit: None,
+        }),
+        "GPS Altitude" | "Pressure Altitude" => ColumnKind::Parsed(ColumnSpec {
+            data_type: DataType::Int32,
+            unit: None,
+        }),
         "Ground Speed" | "Indicated Airspeed" | "True Airspeed" | "Turn Rate"
-        | "Vertical Speed" => ColumnKind::Parsed(RATE_TYPE),
+        | "Vertical Speed" => ColumnKind::Parsed(ColumnSpec {
+            data_type: RATE_TYPE,
+            unit: None,
+        }),
         "Ground Track" | "Magnetic Heading" | "Mag Var" | "Pitch" | "Roll" => {
-            ColumnKind::Parsed(ANGLE_TYPE)
+            ColumnKind::Parsed(ColumnSpec {
+                data_type: ANGLE_TYPE,
+                unit: None,
+            })
         }
-        "Vertical Accel" | "Manifold Pressure" | "Fuel Pressure" | "Fuel Remaining" | "Amps"
-        | "Hobbs Time" | "Tach Time" => ColumnKind::Parsed(SINGLE_DECIMAL_TYPE),
-        "AP Engaged" | "AP Roll Mode" => ColumnKind::Parsed(DataType::UInt8),
-        "Oil Pressure" | "Oil Temp" => ColumnKind::Parsed(DataType::Int16),
-        "Percent Power" => ColumnKind::Parsed(DataType::UInt8),
-        "GPS Date & Time" => ColumnKind::Parsed(DataType::Timestamp(
-            arrow::datatypes::TimeUnit::Second,
-            Some("UTC".into()),
-        )),
+        "Vertical Accel" | "Manifold Pressure" | "Fuel Pressure" | "Fuel Remaining" => {
+            ColumnKind::Parsed(ColumnSpec {
+                data_type: SINGLE_DECIMAL_TYPE,
+                unit: None,
+            })
+        }
+        "Amps" => ColumnKind::Parsed(ColumnSpec {
+            data_type: SINGLE_DECIMAL_TYPE,
+            unit: Some(Measurement::ElectricCurrent(ElectricCurrentUnit::Ampere)),
+        }),
+        "Hobbs Time" | "Tach Time" => ColumnKind::Parsed(ColumnSpec {
+            data_type: SINGLE_DECIMAL_TYPE,
+            unit: Some(Measurement::Time(TimeUnit::Hour)),
+        }),
+        "AP Engaged" | "AP Roll Mode" => ColumnKind::Parsed(ColumnSpec {
+            data_type: DataType::UInt8,
+            unit: None,
+        }),
+        "Oil Pressure" | "Oil Temp" => ColumnKind::Parsed(ColumnSpec {
+            data_type: DataType::Int16,
+            unit: None,
+        }),
+        "Percent Power" => ColumnKind::Parsed(ColumnSpec {
+            data_type: DataType::UInt8,
+            unit: Some(Measurement::Ratio(RatioUnit::Percent)),
+        }),
+        "GPS Date & Time" => ColumnKind::Parsed(ColumnSpec {
+            data_type: DataType::Timestamp(arrow::datatypes::TimeUnit::Second, Some("UTC".into())),
+            unit: None,
+        }),
         _ => classify_column_by_pattern(field_name),
-    }
-}
-
-fn infer_implicit_unit_for_field(field_name: &str) -> Option<Measurement> {
-    fn infer_unit_from_pattern(field_name: &str) -> Option<Measurement> {
-        let (_, unit) = column_by_pattern(field_name)?;
-        unit
-    }
-
-    match field_name {
-        "Amps" => Some(Measurement::ElectricCurrent(ElectricCurrentUnit::Ampere)),
-        _ => infer_unit_from_pattern(field_name),
     }
 }
 
