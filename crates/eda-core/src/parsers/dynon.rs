@@ -382,7 +382,7 @@ struct SessionBuilder {
 }
 
 impl SessionBuilder {
-    fn new(header: &Header, batch_size: usize) -> SessionBuilder {
+    fn new(header: &Header, batch_size: usize) -> Self {
         // The size of fields should match the size of the vector of fields to be parsed.
         assert_eq!(header.schema.fields().len(), header.fields_to_parse.len());
 
