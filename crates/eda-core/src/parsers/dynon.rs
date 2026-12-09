@@ -1,11 +1,9 @@
+use super::csv_parser::*;
 use crate::schema::*;
 use crate::units::*;
-use arrow::compute::concat_batches;
-use arrow::csv::ReaderBuilder;
-use arrow::csv::reader::Decoder;
-use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaBuilder, SchemaRef};
+use arrow::datatypes::{DataType, Field, SchemaBuilder};
 use arrow::record_batch::RecordBatch;
-use log::{info, trace, warn};
+use log::{trace, warn};
 use regex::{Regex, RegexSet};
 use std::io::BufRead;
 use std::sync::LazyLock;
@@ -36,34 +34,114 @@ pub enum DynonParserError {
 pub const SESSION_TIME: &str = "Session Time";
 pub const DYNON_VENDOR: &str = "Dynon";
 
+pub struct DynonParser {}
+
+impl CsvParser for DynonParser {
+    type Error = DynonParserError;
+
+    fn parse_header(file_buf: &mut impl BufRead) -> Result<Header, Self::Error> {
+        let mut lines = file_buf.lines();
+
+        let header = lines.next().ok_or(DynonParserError::NoHeader)??;
+
+        let num_fields = header.matches(',').count() + 1;
+        let fields = header.split(',').map(|s| s.trim());
+        let mut fields_to_parse: Vec<usize> = Vec::new();
+
+        let mut schema_builder = SchemaBuilder::new();
+        schema_builder
+            .metadata_mut()
+            .insert(VENDOR_KEY, DYNON_VENDOR);
+        for (i, f) in fields.enumerate() {
+            if i == 0 && f != SESSION_TIME {
+                return Err(DynonParserError::NotDynon {
+                    found: f.chars().take(40).collect(),
+                });
+            }
+            if f.is_empty() {
+                continue;
+            }
+            let field = match field_from_header(f) {
+                FieldKind::Parsed(f) => f,
+                FieldKind::UnknownUnit(f) => {
+                    warn!(
+                        "Could not parse unit {:?} for {}",
+                        f.metadata().get(RAW_UNIT_KEY),
+                        f.name()
+                    );
+                    f
+                }
+                FieldKind::Skipped => {
+                    trace!("Skipping {f}");
+                    continue;
+                }
+                FieldKind::Unknown => {
+                    warn!("Unknown field {f}, skipping");
+                    continue;
+                }
+            };
+            schema_builder.push(field);
+            fields_to_parse.push(i);
+        }
+        Ok(Header {
+            schema: schema_builder.finish().into(),
+            num_fields,
+            fields_to_parse,
+        })
+    }
+
+    fn parse_data(
+        file_buf: &mut impl BufRead,
+        header: &Header,
+        batch_size: usize,
+    ) -> Result<Vec<RecordBatch>, Self::Error> {
+        let num_commas = header.num_fields - 1;
+        let mut session_builder = SessionBuilder::new(header, batch_size);
+
+        let mut prev_session_time: f32 = 0.0;
+        let mut skipped_lines: usize = 0;
+        for (line_no, line) in (2..).zip(file_buf.lines()) {
+            let line = line?;
+            if line.matches(',').count() != num_commas {
+                trace!("Skipping incomplete line {line_no}");
+                skipped_lines += 1;
+                continue;
+            }
+            let session_time = line
+                .split(',')
+                .next()
+                .unwrap_or_default()
+                .parse::<f32>()
+                .map_err(|source| DynonParserError::BadSessionTime {
+                    line: line_no,
+                    source,
+                })?;
+            if session_time < prev_session_time {
+                trace!(
+                    "Session time rollback found at line {line_no}, {prev_session_time} ⇒ {session_time}, flushing records"
+                );
+                session_builder.end_session()?;
+                trace!("Flush complete, RecordBatch created");
+            }
+            prev_session_time = session_time;
+
+            session_builder.push_line(line.as_str())?;
+        }
+        let sessions = session_builder.finish()?;
+
+        // We can have up to one broken line per session (at the end of the session).
+        if skipped_lines > sessions.len() {
+            warn!(
+                "Skipped {skipped_lines} incomplete lines, found only {} sessions",
+                sessions.len()
+            );
+        }
+        Ok(sessions)
+    }
+}
+
 pub fn parse_as_dynon(reader: &mut impl BufRead) -> Result<Vec<RecordBatch>, DynonParserError> {
-    // Batch 16k rows for reading at a time.
-    const BATCH_SIZE: usize = 16 * 1024;
-    parse_file(reader, BATCH_SIZE)
-}
-
-struct Header {
-    schema: SchemaRef,
-    num_fields: usize,
-    fields_to_parse: Vec<usize>,
-}
-
-fn parse_file(
-    reader: &mut impl BufRead,
-    batch_size: usize,
-) -> Result<Vec<RecordBatch>, DynonParserError> {
-    trace!("Reading header");
-    let header = parse_header(reader)?;
-    let schema: SchemaRef = header.schema.clone();
-    trace!("Read header, constructing CSV reader");
-    trace!("Schema: {schema}, metadata: {:?}", schema.metadata());
-    trace!("Fields to parse: {:?}", header.fields_to_parse);
-    let record_batches = parse_csv(reader, &header, batch_size)?;
-    info!(
-        "Dynon file parsed, {} sessions detected",
-        record_batches.len()
-    );
-    Ok(record_batches)
+    DynonParser::parse(reader)
 }
 
 enum FieldKind {
@@ -71,57 +149,6 @@ enum FieldKind {
     Skipped,
     Unknown,
     UnknownUnit(Field),
-}
-
-fn parse_header(file_buf: &mut impl BufRead) -> Result<Header, DynonParserError> {
-    let mut lines = file_buf.lines();
-
-    let header = lines.next().ok_or(DynonParserError::NoHeader)??;
-
-    let num_fields = header.matches(',').count() + 1;
-    let fields = header.split(',').map(|s| s.trim());
-    let mut fields_to_parse: Vec<usize> = Vec::new();
-
-    let mut schema_builder = SchemaBuilder::new();
-    schema_builder
-        .metadata_mut()
-        .insert(VENDOR_KEY, DYNON_VENDOR);
-    for (i, f) in fields.enumerate() {
-        if i == 0 && f != SESSION_TIME {
-            return Err(DynonParserError::NotDynon {
-                found: f.chars().take(40).collect(),
-            });
-        }
-        if f.is_empty() {
-            continue;
-        }
-        let field = match field_from_header(f) {
-            FieldKind::Parsed(f) => f,
-            FieldKind::UnknownUnit(f) => {
-                warn!(
-                    "Could not parse unit {:?} for {}",
-                    f.metadata().get(RAW_UNIT_KEY),
-                    f.name()
-                );
-                f
-            }
-            FieldKind::Skipped => {
-                trace!("Skipping {f}");
-                continue;
-            }
-            FieldKind::Unknown => {
-                warn!("Unknown field {f}, skipping");
-                continue;
-            }
-        };
-        schema_builder.push(field);
-        fields_to_parse.push(i);
-    }
-    Ok(Header {
-        schema: schema_builder.finish().into(),
-        num_fields,
-        fields_to_parse,
-    })
 }
 
 #[derive(Clone)]
@@ -356,126 +383,6 @@ fn classify_column(field_name: &str) -> ColumnKind {
     }
 }
 
-struct SessionBuilder {
-    decoder: Decoder,
-    chunks: Vec<RecordBatch>,
-    sessions: Vec<RecordBatch>,
-}
-
-impl SessionBuilder {
-    fn new(header: &Header, batch_size: usize) -> Self {
-        // The size of fields should match the size of the vector of fields to be parsed.
-        assert_eq!(header.schema.fields().len(), header.fields_to_parse.len());
-
-        // Construct a new schema that's padded to the maximum number of fields
-        let mut padded_fields: Vec<FieldRef> = (0..header.num_fields)
-            .map(|i| Field::new(format!("_pad_{i}"), DataType::Null, true).into())
-            .collect();
-        for (&i, f) in header
-            .fields_to_parse
-            .iter()
-            .zip(header.schema.fields().iter())
-        {
-            padded_fields[i] = f.clone();
-        }
-
-        let padded_schema: SchemaRef = Schema::new(padded_fields).into();
-        let decoder = ReaderBuilder::new(padded_schema)
-            .with_header(false)
-            .with_batch_size(batch_size)
-            .with_projection(header.fields_to_parse.clone())
-            .build_decoder();
-        Self {
-            decoder,
-            chunks: Vec::new(),
-            sessions: Vec::new(),
-        }
-    }
-
-    fn push_line(&mut self, line: &str) -> arrow::error::Result<()> {
-        if self.decoder.capacity() == 0 {
-            trace!("CSV decoder full, flushing");
-            self.chunks.extend(self.decoder.flush()?);
-        }
-        let consumed = self.decoder.decode(line.as_bytes())?;
-        debug_assert_eq!(consumed, line.len());
-        let consumed = self.decoder.decode(b"\n")?;
-        debug_assert_eq!(consumed, 1);
-        Ok(())
-    }
-
-    fn end_session(&mut self) -> arrow::error::Result<()> {
-        trace!("Flushing CSV decoder");
-        if let Some(record) = self.decoder.flush()? {
-            self.chunks.push(record);
-        }
-        if !self.chunks.is_empty() {
-            self.sessions.push(concat_batches(
-                &self.chunks[0].schema(),
-                self.chunks.iter(),
-            )?);
-            self.chunks.clear();
-        } else {
-            warn!("No data found, record was not added");
-        }
-        Ok(())
-    }
-
-    fn finish(mut self) -> arrow::error::Result<Vec<RecordBatch>> {
-        self.end_session()?;
-        Ok(self.sessions)
-    }
-}
-
-fn parse_csv(
-    file_buf: &mut impl BufRead,
-    header: &Header,
-    batch_size: usize,
-) -> Result<Vec<RecordBatch>, DynonParserError> {
-    let num_commas = header.num_fields - 1;
-    let mut session_builder = SessionBuilder::new(header, batch_size);
-
-    let mut prev_session_time: f32 = 0.0;
-    let mut skipped_lines: usize = 0;
-    for (line_no, line) in (2..).zip(file_buf.lines()) {
-        let line = line?;
-        if line.matches(',').count() != num_commas {
-            trace!("Skipping incomplete line {line_no}");
-            skipped_lines += 1;
-            continue;
-        }
-        let session_time = line
-            .split(',')
-            .next()
-            .unwrap_or_default()
-            .parse::<f32>()
-            .map_err(|source| DynonParserError::BadSessionTime {
-                line: line_no,
-                source,
-            })?;
-        if session_time < prev_session_time {
-            trace!(
-                "Session time rollback found at line {line_no}, {prev_session_time} ⇒ {session_time}, flushing records"
-            );
-            session_builder.end_session()?;
-            trace!("Flush complete, RecordBatch created");
-        }
-        prev_session_time = session_time;
-
-        session_builder.push_line(line.as_str())?;
-    }
-    let sessions = session_builder.finish()?;
-
-    // We can have up to one broken line per session (at the end of the session).
-    if skipped_lines > sessions.len() {
-        warn!(
-            "Skipped {skipped_lines} incomplete lines, found only {} sessions",
-            sessions.len()
-        );
-    }
-    Ok(sessions)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -486,7 +393,7 @@ mod tests {
     #[test]
     fn non_dynon_file_is_rejected() {
         let mut cursor = Cursor::new("Foo,Bar\n15,243.9");
-        let err = parse_file(&mut cursor, 5).unwrap_err();
+        let err = DynonParser::parse_with_batch_size(&mut cursor, 5).unwrap_err();
         match err {
             DynonParserError::NotDynon { found: f } => {
                 assert_eq!(f, "Foo")
@@ -500,7 +407,7 @@ mod tests {
         let mut cursor = Cursor::new(
             "Session Time,Foo,Latitude (deg)\n0.06,aardvark,\n1.06,chameleon,47.32756\n",
         );
-        let res = parse_file(&mut cursor, 5)?;
+        let res = DynonParser::parse_with_batch_size(&mut cursor, 5)?;
         assert_eq!(res.len(), 1);
         let res = &res[0];
         assert_eq!(
@@ -542,7 +449,7 @@ mod tests {
             "2.56,2026-12-15 17:36:56,\n",
         );
         let mut cursor = Cursor::new(lines);
-        let res = parse_file(&mut cursor, 8)?;
+        let res = DynonParser::parse_with_batch_size(&mut cursor, 8)?;
         assert_eq!(res.len(), 2);
         assert_eq!(res[0].num_rows(), 2);
         assert_eq!(res[1].num_rows(), 3);
@@ -574,7 +481,7 @@ mod tests {
             "2.56,1\n",
         );
         let mut cursor = Cursor::new(lines);
-        let res = parse_file(&mut cursor, 8)?;
+        let res = DynonParser::parse_with_batch_size(&mut cursor, 8)?;
         assert_eq!(res.len(), 2);
         assert_eq!(res[0].num_rows(), 1);
         assert_eq!(res[1].num_rows(), 2);
@@ -592,7 +499,7 @@ mod tests {
     #[test]
     fn sample_dynon_file_parses_with_batching() -> Result<(), DynonParserError> {
         let mut cursor = Cursor::new(include_str!("../../tests/data/dynon-sample-1.csv"));
-        let res = parse_file(&mut cursor, 4)?;
+        let res = DynonParser::parse_with_batch_size(&mut cursor, 4)?;
         assert_eq!(res.len(), 2);
         assert_eq!(res[0].num_rows(), 8);
         assert_eq!(res[1].num_rows(), 2);

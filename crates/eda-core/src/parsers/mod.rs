@@ -1,3 +1,4 @@
+mod csv_parser;
 mod dynon;
 
 pub use dynon::DynonParserError;
