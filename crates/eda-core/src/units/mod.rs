@@ -263,9 +263,9 @@ measurement! {
 mod tests {
     use super::*;
     use float_cmp::{F64Margin, assert_approx_eq};
-    use sif::parameterized;
+    use rstest::rstest;
 
-    #[parameterized]
+    #[rstest]
     #[case(
         Measurement::Acceleration(AccelerationUnit::StandardGravity),
         1.5,
@@ -374,7 +374,12 @@ mod tests {
         Measurement::VolumeRate(VolumeRateUnit::LiterPerHour),
         56.78913
     )]
-    fn unit_conversion(unit_a: Measurement, value_a: f64, unit_b: Measurement, value_b: f64) {
+    fn unit_conversion(
+        #[case] unit_a: Measurement,
+        #[case] value_a: f64,
+        #[case] unit_b: Measurement,
+        #[case] value_b: f64,
+    ) {
         {
             let converted = unit_a.convert(unit_b, value_a);
             assert_approx_eq!(
@@ -401,7 +406,7 @@ mod tests {
         }
     }
 
-    #[parameterized]
+    #[rstest]
     #[case(Measurement::Acceleration(AccelerationUnit::MeterPerSecondSquare))]
     #[case(Measurement::Acceleration(AccelerationUnit::StandardGravity))]
     #[case(Measurement::Angle(AngleUnit::Degree))]
@@ -432,7 +437,7 @@ mod tests {
     #[case(Measurement::Volume(VolumeUnit::Liter))]
     #[case(Measurement::VolumeRate(VolumeRateUnit::GallonPerHour))]
     #[case(Measurement::VolumeRate(VolumeRateUnit::LiterPerHour))]
-    fn unit_parsing_round_trip(m: Measurement) {
+    fn unit_parsing_round_trip(#[case] m: Measurement) {
         let unit_str = m.as_str();
         let m_parsed = unit_str.parse::<Measurement>();
         assert!(m_parsed.is_ok());
