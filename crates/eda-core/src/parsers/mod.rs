@@ -1,66 +1,16 @@
 mod csv_parser;
 mod dynon;
-
-pub use dynon::DynonParserError;
-use dynon::parse_as_dynon;
+mod parser;
+mod parser_registry;
 
 use arrow::record_batch::RecordBatch;
-use log::trace;
-use std::fs::File;
-use std::io::{BufRead, BufReader, Seek};
-use std::path::{Path, PathBuf};
-use thiserror::Error;
+pub use parser_registry::ParserRegistry;
+use parser_registry::ParserRegistryError;
+use std::path::Path;
 
-#[derive(Debug, Error)]
-pub enum ParserError {
-    #[error(transparent)]
-    Dynon(#[from] dynon::DynonParserError),
-    #[error("Unrecognized file extension {0:?}")]
-    UnrecognizedExtension(String),
-    #[error("No file name extension detected")]
-    NoFileExtension,
-    #[error("Unable to parse file")]
-    CannotParse,
-    #[error(transparent)]
-    Io(#[from] std::io::Error),
-    #[error("Failed to open file {path}")]
-    Open {
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-}
+pub type ParserError = ParserRegistryError;
 
 pub fn try_parse(file_path: impl AsRef<Path>) -> Result<Vec<RecordBatch>, ParserError> {
-    let path = file_path.as_ref();
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .ok_or(ParserError::NoFileExtension)?
-        .to_ascii_lowercase();
-    let file = File::open(path).map_err(|source| ParserError::Open {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    match ext.as_str() {
-        "csv" => {
-            trace!("Trying to parse CSV file {:?}", path);
-            try_parse_csv(BufReader::new(file))
-        }
-        "jpi" => todo!("JPI parser"),
-        other => Err(ParserError::UnrecognizedExtension(other.to_owned())),
-    }
-}
-
-fn try_parse_csv<R: BufRead + Seek>(mut reader: R) -> Result<Vec<RecordBatch>, ParserError> {
-    match parse_as_dynon(&mut reader) {
-        Ok(batches) => return Ok(batches),
-        Err(err @ DynonParserError::NotDynon { .. }) => {
-            trace!("{err}; trying next parser");
-        }
-        Err(err) => return Err(err.into()),
-    };
-    reader.rewind()?;
-    // TODO: Try parsing Garmin here.
-    Err(ParserError::CannotParse)
+    let parser_registry = ParserRegistry::default();
+    parser_registry.parse(file_path)
 }

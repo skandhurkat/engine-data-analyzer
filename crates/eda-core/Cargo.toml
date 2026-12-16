@@ -14,3 +14,4 @@ uom = "0.38"
 [dev-dependencies]
 float-cmp = "0.10"
 rstest = "0.29"
+test-log = "0.2"

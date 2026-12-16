@@ -2,8 +2,7 @@ use super::csv_parser::*;
 use crate::schema::*;
 use crate::units::*;
 use arrow::datatypes::{DataType, Field, SchemaBuilder};
-use arrow::record_batch::RecordBatch;
-use log::{trace, warn};
+use log::{debug, trace, warn};
 use regex::{Regex, RegexSet};
 use std::io::BufRead;
 use std::sync::LazyLock;
@@ -11,12 +10,6 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum DynonParserError {
-    #[error("I/O error reading input")]
-    Io(#[from] std::io::Error),
-
-    #[error("not a Dynon file: expected first column \"{SESSION_TIME}\", found {found:?}")]
-    NotDynon { found: String },
-
     #[error("Could not read header from file")]
     NoHeader,
 
@@ -26,21 +19,37 @@ pub enum DynonParserError {
         #[source]
         source: std::num::ParseFloatError,
     },
-
-    #[error(transparent)]
-    Arrow(#[from] arrow::error::ArrowError),
 }
 
 pub const SESSION_TIME: &str = "Session Time";
 pub const DYNON_VENDOR: &str = "Dynon";
 
-pub struct DynonParser {}
+pub struct DynonFormat {}
 
-impl CsvParser for DynonParser {
-    type Error = DynonParserError;
+pub(crate) struct DynonParserState {
+    last_session_time: f32,
+}
 
-    fn parse_header(file_buf: &mut impl BufRead) -> Result<Header, Self::Error> {
-        let mut lines = file_buf.lines();
+impl Default for DynonParserState {
+    fn default() -> Self {
+        DynonParserState {
+            last_session_time: -1.0,
+        }
+    }
+}
+
+impl CsvFormat for DynonFormat {
+    type DataParserState = DynonParserState;
+
+    fn name(&self) -> &'static str {
+        DYNON_VENDOR
+    }
+
+    fn parse_header(
+        &self,
+        reader: &mut dyn BufRead,
+    ) -> Result<ParseHeaderOutcome, Box<dyn std::error::Error + Send + Sync>> {
+        let mut lines = reader.lines();
 
         let header = lines.next().ok_or(DynonParserError::NoHeader)??;
 
@@ -54,9 +63,11 @@ impl CsvParser for DynonParser {
             .insert(VENDOR_KEY, DYNON_VENDOR);
         for (i, f) in fields.enumerate() {
             if i == 0 && f != SESSION_TIME {
-                return Err(DynonParserError::NotDynon {
-                    found: f.chars().take(40).collect(),
-                });
+                debug!(
+                    "Not a Dynon file, expected the first column to be {SESSION_TIME}, got {:?}",
+                    f
+                );
+                return Ok(ParseHeaderOutcome::NotThisFormat);
             }
             if f.is_empty() {
                 continue;
@@ -83,65 +94,49 @@ impl CsvParser for DynonParser {
             schema_builder.push(field);
             fields_to_parse.push(i);
         }
-        Ok(Header {
-            schema: schema_builder.finish().into(),
-            num_fields,
-            fields_to_parse,
-        })
+        Ok(ParseHeaderOutcome::Parsed((
+            Header {
+                schema: schema_builder.finish().into(),
+                num_fields,
+                fields_to_parse,
+            },
+            1,
+        )))
     }
 
-    fn parse_data(
-        file_buf: &mut impl BufRead,
-        header: &Header,
-        batch_size: usize,
-    ) -> Result<Vec<RecordBatch>, Self::Error> {
-        let num_commas = header.num_fields - 1;
-        let mut session_builder = SessionBuilder::new(header, batch_size);
-
-        let mut prev_session_time: f32 = 0.0;
-        let mut skipped_lines: usize = 0;
-        for (line_no, line) in (2..).zip(file_buf.lines()) {
-            let line = line?;
-            if line.matches(',').count() != num_commas {
-                trace!("Skipping incomplete line {line_no}");
-                skipped_lines += 1;
-                continue;
-            }
-            let session_time = line
-                .split(',')
-                .next()
-                .unwrap_or_default()
-                .parse::<f32>()
-                .map_err(|source| DynonParserError::BadSessionTime {
-                    line: line_no,
-                    source,
-                })?;
-            if session_time < prev_session_time {
+    fn get_row_decision(
+        &self,
+        parser_state: &mut DynonParserState,
+        line_no: usize,
+        line: &str,
+    ) -> Result<RowDecision, Box<dyn std::error::Error + Send + Sync>> {
+        let session_time = line
+            .split(',')
+            .next()
+            .unwrap_or_default()
+            .parse::<f32>()
+            .map_err(|source| DynonParserError::BadSessionTime {
+                line: line_no,
+                source,
+            })?;
+        let previous_session_time = parser_state.last_session_time;
+        parser_state.last_session_time = session_time;
+        match previous_session_time.total_cmp(&session_time) {
+            std::cmp::Ordering::Greater => {
                 trace!(
-                    "Session time rollback found at line {line_no}, {prev_session_time} ⇒ {session_time}, flushing records"
+                    "Session time rollback detected at line {line_no}: {previous_session_time} => {session_time}"
                 );
-                session_builder.end_session()?;
-                trace!("Flush complete, RecordBatch created");
+                Ok(RowDecision::StartNewSession)
             }
-            prev_session_time = session_time;
-
-            session_builder.push_line(line.as_str())?;
+            std::cmp::Ordering::Equal => {
+                warn!(
+                    "Session time at line {line_no} matches session time at previous line, skipping"
+                );
+                Ok(RowDecision::Skip)
+            }
+            std::cmp::Ordering::Less => Ok(RowDecision::Parse),
         }
-        let sessions = session_builder.finish()?;
-
-        // We can have up to one broken line per session (at the end of the session).
-        if skipped_lines > sessions.len() {
-            warn!(
-                "Skipped {skipped_lines} incomplete lines, found only {} sessions",
-                sessions.len()
-            );
-        }
-        Ok(sessions)
     }
-}
-
-pub fn parse_as_dynon(reader: &mut impl BufRead) -> Result<Vec<RecordBatch>, DynonParserError> {
-    DynonParser::parse(reader)
 }
 
 enum FieldKind {
@@ -385,29 +380,31 @@ fn classify_column(field_name: &str) -> ColumnKind {
 
 #[cfg(test)]
 mod tests {
+    use crate::parsers::parser::ParserOutcome;
+
     use super::*;
     use arrow::array::AsArray;
     use arrow::datatypes::{Decimal32Type, TimestampSecondType};
+    use std::assert_matches;
     use std::io::Cursor;
+    use test_log::test;
 
     #[test]
     fn non_dynon_file_is_rejected() {
         let mut cursor = Cursor::new("Foo,Bar\n15,243.9");
-        let err = DynonParser::parse_with_batch_size(&mut cursor, 5).unwrap_err();
-        match err {
-            DynonParserError::NotDynon { found: f } => {
-                assert_eq!(f, "Foo")
-            }
-            err => panic!("Incorrect error type, expected NotDynon, got {}", err),
-        }
+        let res = DynonFormat {}.parse_with_batch_size(&mut cursor, 5);
+        assert_eq!(res.unwrap(), ParserOutcome::NotThisFormat);
     }
 
     #[test]
-    fn unknown_column_is_ignored() -> Result<(), DynonParserError> {
+    fn unknown_column_is_ignored() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let mut cursor = Cursor::new(
             "Session Time,Foo,Latitude (deg)\n0.06,aardvark,\n1.06,chameleon,47.32756\n",
         );
-        let res = DynonParser::parse_with_batch_size(&mut cursor, 5)?;
+        let outcome = DynonFormat {}.parse_with_batch_size(&mut cursor, 5)?;
+        let ParserOutcome::Parsed(res) = outcome else {
+            panic!("Could not parse as Dynon");
+        };
         assert_eq!(res.len(), 1);
         let res = &res[0];
         assert_eq!(
@@ -439,7 +436,31 @@ mod tests {
     }
 
     #[test]
-    fn session_time_rollback_starts_new_session() -> Result<(), DynonParserError> {
+    fn row_decision() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let parser = DynonFormat {};
+        let mut state = DynonParserState::default();
+        // Session time increases, should be a parse decision
+        let decision = parser.get_row_decision(&mut state, 2, "0.01,Foo,Bar")?;
+        assert_matches!(decision, RowDecision::Parse);
+
+        // Session time increases, continue parsing
+        let decision = parser.get_row_decision(&mut state, 2, "1.06,Foo,Bar")?;
+        assert_matches!(decision, RowDecision::Parse);
+
+        // Session time equal, skip
+        let decision = parser.get_row_decision(&mut state, 2, "1.06,Foo,Bar")?;
+        assert_matches!(decision, RowDecision::Skip);
+
+        // Session time rollback, start new session
+        let decision = parser.get_row_decision(&mut state, 2, "0.01,Foo,Bar")?;
+        assert_matches!(decision, RowDecision::StartNewSession);
+
+        Ok(())
+    }
+
+    #[test]
+    fn session_time_rollback_starts_new_session()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let lines = concat!(
             "Session Time,GPS Date & Time,\n",
             "0.06,2026-12-03 12:06:01,\n",
@@ -449,7 +470,10 @@ mod tests {
             "2.56,2026-12-15 17:36:56,\n",
         );
         let mut cursor = Cursor::new(lines);
-        let res = DynonParser::parse_with_batch_size(&mut cursor, 8)?;
+        let outcome = DynonFormat {}.parse_with_batch_size(&mut cursor, 8)?;
+        let ParserOutcome::Parsed(res) = outcome else {
+            panic!("Could not parse as Dynon");
+        };
         assert_eq!(res.len(), 2);
         assert_eq!(res[0].num_rows(), 2);
         assert_eq!(res[1].num_rows(), 3);
@@ -471,7 +495,7 @@ mod tests {
     }
 
     #[test]
-    fn incomplete_lines_are_skipped() -> Result<(), DynonParserError> {
+    fn incomplete_lines_are_skipped() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let lines = concat!(
             "Session Time,Mag Var (deg),\n",
             "0.06,14.9,\n",
@@ -481,7 +505,10 @@ mod tests {
             "2.56,1\n",
         );
         let mut cursor = Cursor::new(lines);
-        let res = DynonParser::parse_with_batch_size(&mut cursor, 8)?;
+        let outcome = DynonFormat {}.parse_with_batch_size(&mut cursor, 8)?;
+        let ParserOutcome::Parsed(res) = outcome else {
+            panic!("Could not parse as Dynon");
+        };
         assert_eq!(res.len(), 2);
         assert_eq!(res[0].num_rows(), 1);
         assert_eq!(res[1].num_rows(), 2);
@@ -497,9 +524,13 @@ mod tests {
     }
 
     #[test]
-    fn sample_dynon_file_parses_with_batching() -> Result<(), DynonParserError> {
+    fn sample_dynon_file_parses_with_batching()
+    -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let mut cursor = Cursor::new(include_str!("../../tests/data/dynon-sample-1.csv"));
-        let res = DynonParser::parse_with_batch_size(&mut cursor, 4)?;
+        let outcome = DynonFormat {}.parse_with_batch_size(&mut cursor, 4)?;
+        let ParserOutcome::Parsed(res) = outcome else {
+            panic!("Could not parse as Dynon");
+        };
         assert_eq!(res.len(), 2);
         assert_eq!(res[0].num_rows(), 8);
         assert_eq!(res[1].num_rows(), 2);
