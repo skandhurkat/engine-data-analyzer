@@ -80,8 +80,8 @@ impl ParserRegistry {
                 trace!("Extension does not match for parser {parser_name}")
             }
         }
-        Err(ParserRegistryError::CannotParse(String::from(
-            path.to_str().map_or_default(|_| ""),
-        )))
+        Err(ParserRegistryError::CannotParse(
+            path.to_string_lossy().into_owned(),
+        ))
     }
 }
