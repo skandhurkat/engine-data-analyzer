@@ -1,5 +1,6 @@
 mod csv_parser;
 mod dynon;
+mod garmin;
 mod parser;
 mod parser_registry;
 

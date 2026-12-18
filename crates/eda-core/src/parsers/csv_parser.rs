@@ -1,25 +1,28 @@
 use super::parser::{Parser, ParserError, ParserOutcome};
+use crate::schema::*;
+use crate::units::*;
 use arrow::compute::concat_batches;
 use arrow::csv::reader::{Decoder, ReaderBuilder};
 use arrow::datatypes::{DataType, Field, FieldRef, Schema, SchemaRef};
 use arrow::record_batch::RecordBatch;
 use log::{info, trace, warn};
+use regex::Regex;
 use std::io::BufRead;
 
 #[derive(Debug)]
-pub(crate) enum ParseHeaderOutcome {
+pub(super) enum ParseHeaderOutcome {
     Parsed((Header, usize)),
     NotThisFormat,
 }
 
 #[derive(Debug)]
-pub(crate) enum RowDecision {
+pub(super) enum RowDecision {
     Parse,
     Skip,
     StartNewSession,
 }
 
-pub(crate) trait CsvFormat: Send + Sync {
+pub(super) trait CsvFormat: Send + Sync {
     type DataParserState: Default;
 
     fn name(&self) -> &'static str;
@@ -92,6 +95,61 @@ pub(crate) trait CsvFormat: Send + Sync {
         Ok(sessions)
     }
 
+    fn get_field(field_name: &str, unit: Option<&str>) -> Option<Field> {
+        let formatted_field = match unit {
+            Some(unit) => format!("{field_name} ({unit})"),
+            None => field_name.to_string(),
+        };
+        let (data_type, opt_unit, nullable) = match Self::classify_column(field_name) {
+            ColumnKind::Unknown => {
+                warn!("Unknown field {formatted_field}, skipping");
+                return None;
+            }
+            ColumnKind::Skipped => {
+                trace!("Skipping field {formatted_field}");
+                return None;
+            }
+            ColumnKind::Parsed(column_spec) => {
+                trace!("Detected field {formatted_field}");
+                (
+                    column_spec.data_type,
+                    column_spec.unit,
+                    column_spec.nullable,
+                )
+            }
+        };
+        let mut field = Field::new(field_name, data_type, nullable);
+        if let Some(raw_unit_str) = unit {
+            field.metadata_mut().insert(RAW_UNIT_KEY, raw_unit_str);
+        }
+        let unit: Option<Measurement> = match unit {
+            Some(unit) => {
+                if opt_unit.is_some() {
+                    warn!(
+                        "Inferred unit {opt_unit:?} and explicit unit {unit:?} both provided, will attempt to use provided unit",
+                    );
+                }
+                match Self::classify_unit(unit) {
+                    UnitKind::Unit(unit) => Some(unit),
+                    UnitKind::NoUnit => None,
+                    UnitKind::UnknownUnit => {
+                        warn!("Could not parse unit {unit} for {field_name}");
+                        return Some(field);
+                    }
+                }
+            }
+            None => opt_unit,
+        };
+        if let Some(unit) = unit {
+            field.metadata_mut().insert(UNIT_KEY, unit.as_str());
+        }
+        Some(field)
+    }
+
+    fn classify_column(field_name: &str) -> ColumnKind;
+
+    fn classify_unit(unit: &str) -> UnitKind;
+
     fn get_row_decision(
         &self,
         parser_state: &mut Self::DataParserState,
@@ -117,7 +175,7 @@ impl<T: CsvFormat> Parser for T {
 }
 
 #[derive(Debug)]
-pub(crate) struct Header {
+pub(super) struct Header {
     pub schema: SchemaRef,
     pub num_fields: usize,
     pub fields_to_parse: Vec<usize>,
@@ -152,6 +210,7 @@ impl SessionBuilder {
             .with_header(false)
             .with_batch_size(batch_size)
             .with_projection(header.fields_to_parse.clone())
+            .with_null_regex(Regex::new(r"^\s*$").unwrap())
             .build_decoder();
         Self {
             decoder,
@@ -193,4 +252,57 @@ impl SessionBuilder {
         self.end_session()?;
         Ok(self.sessions)
     }
+}
+
+#[derive(Clone)]
+pub(super) struct ColumnSpec {
+    pub(super) data_type: DataType,
+    pub(super) unit: Option<Measurement>,
+    pub(super) nullable: bool,
+}
+
+impl ColumnSpec {
+    pub(super) fn new(data_type: DataType) -> Self {
+        Self {
+            data_type,
+            unit: None,
+            nullable: true,
+        }
+    }
+
+    pub(super) fn new_with_unit(data_type: DataType, unit: Measurement) -> Self {
+        Self {
+            data_type,
+            unit: Some(unit),
+            nullable: true,
+        }
+    }
+
+    pub(super) fn new_not_null(data_type: DataType) -> Self {
+        Self {
+            data_type,
+            unit: None,
+            nullable: false,
+        }
+    }
+
+    pub(super) fn new_not_null_with_unit(data_type: DataType, unit: Measurement) -> Self {
+        Self {
+            data_type,
+            unit: Some(unit),
+            nullable: false,
+        }
+    }
+}
+
+pub(super) enum UnitKind {
+    Unit(Measurement),
+    NoUnit,
+    UnknownUnit,
+}
+
+pub(super) enum ColumnKind {
+    Parsed(ColumnSpec),
+    Skipped,
+    Unknown,
 }

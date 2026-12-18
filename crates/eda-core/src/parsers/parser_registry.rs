@@ -1,4 +1,5 @@
 use super::dynon::*;
+use super::garmin::*;
 use super::parser::{Parser, ParserError, ParserOutcome};
 use arrow::record_batch::RecordBatch;
 use log::trace;
@@ -44,7 +45,7 @@ pub struct ParserRegistry {
 impl Default for ParserRegistry {
     fn default() -> Self {
         ParserRegistry {
-            parsers: vec![Box::new(DynonFormat {})],
+            parsers: vec![Box::new(DynonFormat {}), Box::new(GarminFormat {})],
         }
     }
 }

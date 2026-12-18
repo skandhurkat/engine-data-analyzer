@@ -1,7 +1,7 @@
 use super::csv_parser::*;
 use crate::schema::*;
 use crate::units::*;
-use arrow::datatypes::{DataType, Field, SchemaBuilder};
+use arrow::datatypes::{DataType, SchemaBuilder};
 use log::{debug, trace, warn};
 use regex::{Regex, RegexSet};
 use std::io::BufRead;
@@ -72,24 +72,10 @@ impl CsvFormat for DynonFormat {
             if f.is_empty() {
                 continue;
             }
-            let field = match field_from_header(f) {
-                FieldKind::Parsed(f) => f,
-                FieldKind::UnknownUnit(f) => {
-                    warn!(
-                        "Could not parse unit {:?} for {}",
-                        f.metadata().get(RAW_UNIT_KEY),
-                        f.name()
-                    );
-                    f
-                }
-                FieldKind::Skipped => {
-                    trace!("Skipping {f}");
-                    continue;
-                }
-                FieldKind::Unknown => {
-                    warn!("Unknown field {f}, skipping");
-                    continue;
-                }
+            trace!("Parsing {f}");
+            let (field_name, unit) = split_name_and_unit(f);
+            let Some(field) = Self::get_field(field_name, unit) else {
+                continue;
             };
             schema_builder.push(field);
             fields_to_parse.push(i);
@@ -137,81 +123,98 @@ impl CsvFormat for DynonFormat {
             std::cmp::Ordering::Less => Ok(RowDecision::Parse),
         }
     }
-}
 
-enum FieldKind {
-    Parsed(Field),
-    Skipped,
-    Unknown,
-    UnknownUnit(Field),
-}
-
-#[derive(Clone)]
-struct ColumnSpec {
-    data_type: DataType,
-    unit: Option<Measurement>,
-}
-
-impl ColumnSpec {
-    fn new(data_type: DataType) -> Self {
-        Self {
-            data_type,
-            unit: None,
-        }
-    }
-
-    fn new_with_unit(data_type: DataType, unit: Measurement) -> Self {
-        Self {
-            data_type,
-            unit: Some(unit),
-        }
-    }
-}
-
-enum UnitKind {
-    Unit(Measurement),
-    NoUnit,
-    UnknownUnit,
-}
-
-enum ColumnKind {
-    Parsed(ColumnSpec),
-    Skipped,
-    Unknown,
-}
-
-fn field_from_header(field_header: &str) -> FieldKind {
-    trace!("Parsing {field_header}");
-    let (field_name, unit_str) = split_name_and_unit(field_header);
-    let (data_type, opt_unit) = match classify_column(field_name) {
-        ColumnKind::Unknown => return FieldKind::Unknown,
-        ColumnKind::Skipped => return FieldKind::Skipped,
-        ColumnKind::Parsed(column_spec) => (column_spec.data_type, column_spec.unit),
-    };
-    let mut field = Field::new(field_name, data_type, field_name != SESSION_TIME);
-    if let Some(raw_unit_str) = unit_str {
-        field.metadata_mut().insert(RAW_UNIT_KEY, raw_unit_str);
-    }
-    let unit: Option<Measurement> = match unit_str {
-        Some(unit_str) => {
-            if opt_unit.is_some() {
-                warn!(
-                    "Inferred unit {:?} and explicit unit {:?} both provided, will attempt to use provided unit",
-                    opt_unit, unit_str
-                );
+    fn classify_column(field_name: &str) -> ColumnKind {
+        match field_name {
+            "GPS Fix Quality"
+            | "Number of Satellites"
+            | "Cross Track Error"
+            | "Destination Waypoint ID"
+            | "Range to Destination"
+            | "Bearing to Destination"
+            | "System Time"
+            | "Angle of Attack"
+            | "OAT"
+            | "Barometer Setting"
+            | "Density Altitude"
+            | "Wind Direction"
+            | "Wind Speed"
+            | "Heading Bug"
+            | "Altitude Bug"
+            | "Airspeed Bug"
+            | "Vertical Speed Bug"
+            | "Course"
+            | "Glideslope"
+            | "ELEV POSITION"
+            | "FLAPS POSITION"
+            | "PHEAT CONTACT"
+            | "FUEL PRESSURE"
+            | "Contacts"
+            | "EGT Leaning State" => ColumnKind::Skipped,
+            SESSION_TIME => ColumnKind::Parsed(ColumnSpec::new_not_null_with_unit(
+                DOUBLE_DECIMAL_TYPE,
+                Measurement::Time(TimeUnit::Second),
+            )),
+            "Lateral Accel" => ColumnKind::Parsed(ColumnSpec::new(DOUBLE_DECIMAL_TYPE)),
+            "Latitude" | "Longitude" => ColumnKind::Parsed(ColumnSpec::new(LAT_LONG_TYPE)),
+            "GPS Altitude" | "Pressure Altitude" => {
+                ColumnKind::Parsed(ColumnSpec::new(DataType::Int32))
             }
-            match parse_unit_str(unit_str) {
-                UnitKind::Unit(unit) => Some(unit),
-                UnitKind::NoUnit => None,
-                UnitKind::UnknownUnit => return FieldKind::UnknownUnit(field),
+            "Ground Speed" | "Indicated Airspeed" | "True Airspeed" | "Turn Rate"
+            | "Vertical Speed" => ColumnKind::Parsed(ColumnSpec::new(RATE_TYPE)),
+            "Ground Track" | "Magnetic Heading" | "Mag Var" | "Pitch" | "Roll" => {
+                ColumnKind::Parsed(ColumnSpec::new(ANGLE_TYPE))
             }
+            "Vertical Accel" | "Manifold Pressure" | "Fuel Pressure" | "Fuel Remaining" => {
+                ColumnKind::Parsed(ColumnSpec::new(SINGLE_DECIMAL_TYPE))
+            }
+            "Amps" => ColumnKind::Parsed(ColumnSpec::new_with_unit(
+                SINGLE_DECIMAL_TYPE,
+                Measurement::ElectricCurrent(ElectricCurrentUnit::Ampere),
+            )),
+            "Hobbs Time" | "Tach Time" => ColumnKind::Parsed(ColumnSpec::new_with_unit(
+                SINGLE_DECIMAL_TYPE,
+                Measurement::Time(TimeUnit::Hour),
+            )),
+            "AP Engaged" | "AP Roll Mode" => ColumnKind::Parsed(ColumnSpec::new(DataType::UInt8)),
+            "Oil Pressure" | "Oil Temp" => ColumnKind::Parsed(ColumnSpec::new(DataType::Int16)),
+            "Percent Power" => ColumnKind::Parsed(ColumnSpec::new_with_unit(
+                DataType::UInt8,
+                Measurement::Ratio(RatioUnit::Percent),
+            )),
+            "GPS Date & Time" => ColumnKind::Parsed(ColumnSpec::new(DataType::Timestamp(
+                arrow::datatypes::TimeUnit::Second,
+                Some("UTC".into()),
+            ))),
+            _ => classify_column_by_pattern(field_name),
         }
-        None => opt_unit,
-    };
-    if let Some(unit) = unit {
-        field.metadata_mut().insert(UNIT_KEY, unit.as_str());
     }
-    FieldKind::Parsed(field)
+
+    fn classify_unit(unit: &str) -> UnitKind {
+        match unit {
+            "deg" => UnitKind::Unit(Measurement::Angle(AngleUnit::Degree)),
+            "feet" | "ft" => UnitKind::Unit(Measurement::Length(LengthUnit::Foot)),
+            "NM" => UnitKind::Unit(Measurement::Length(LengthUnit::NauticalMile)),
+            "knots" => UnitKind::Unit(Measurement::Velocity(VelocityUnit::Knot)),
+            "ft/min" => UnitKind::Unit(Measurement::Velocity(VelocityUnit::FootPerMinute)),
+            "deg/s" => UnitKind::Unit(Measurement::AngularVelocity(
+                AngularVelocityUnit::DegreePerSecond,
+            )),
+            "g" => UnitKind::Unit(Measurement::Acceleration(AccelerationUnit::StandardGravity)),
+            "%" => UnitKind::Unit(Measurement::Ratio(RatioUnit::Percent)),
+            "deg C" => UnitKind::Unit(Measurement::Temperature(TemperatureUnit::DegreeCelsius)),
+            "deg F" => UnitKind::Unit(Measurement::Temperature(TemperatureUnit::DegreeFahrenheit)),
+            "inHg" => UnitKind::Unit(Measurement::Pressure(PressureUnit::InchOfMercury)),
+            "PSI" => UnitKind::Unit(Measurement::Pressure(PressureUnit::PoundForcePerSquareInch)),
+            "gal/hr" => UnitKind::Unit(Measurement::VolumeRate(VolumeRateUnit::GallonPerHour)),
+            "gal" => UnitKind::Unit(Measurement::Volume(VolumeUnit::Gallon)),
+            "Sensor V" | "V" => {
+                UnitKind::Unit(Measurement::ElectricPotential(ElectricPotentialUnit::Volt))
+            }
+            "steps" | "octal" | "bool" => UnitKind::NoUnit,
+            _ => UnitKind::UnknownUnit,
+        }
+    }
 }
 
 fn split_name_and_unit(field: &str) -> (&str, Option<&str>) {
@@ -221,35 +224,9 @@ fn split_name_and_unit(field: &str) -> (&str, Option<&str>) {
     }
 }
 
-fn parse_unit_str(unit_str: &str) -> UnitKind {
-    match unit_str {
-        "deg" => UnitKind::Unit(Measurement::Angle(AngleUnit::Degree)),
-        "feet" | "ft" => UnitKind::Unit(Measurement::Length(LengthUnit::Foot)),
-        "NM" => UnitKind::Unit(Measurement::Length(LengthUnit::NauticalMile)),
-        "knots" => UnitKind::Unit(Measurement::Velocity(VelocityUnit::Knot)),
-        "ft/min" => UnitKind::Unit(Measurement::Velocity(VelocityUnit::FootPerMinute)),
-        "deg/s" => UnitKind::Unit(Measurement::AngularVelocity(
-            AngularVelocityUnit::DegreePerSecond,
-        )),
-        "g" => UnitKind::Unit(Measurement::Acceleration(AccelerationUnit::StandardGravity)),
-        "%" => UnitKind::Unit(Measurement::Ratio(RatioUnit::Percent)),
-        "deg C" => UnitKind::Unit(Measurement::Temperature(TemperatureUnit::DegreeCelsius)),
-        "deg F" => UnitKind::Unit(Measurement::Temperature(TemperatureUnit::DegreeFahrenheit)),
-        "inHg" => UnitKind::Unit(Measurement::Pressure(PressureUnit::InchOfMercury)),
-        "PSI" => UnitKind::Unit(Measurement::Pressure(PressureUnit::PoundForcePerSquareInch)),
-        "gal/hr" => UnitKind::Unit(Measurement::VolumeRate(VolumeRateUnit::GallonPerHour)),
-        "gal" => UnitKind::Unit(Measurement::Volume(VolumeUnit::Gallon)),
-        "Sensor V" | "V" => {
-            UnitKind::Unit(Measurement::ElectricPotential(ElectricPotentialUnit::Volt))
-        }
-        "steps" | "octal" | "bool" => UnitKind::NoUnit,
-        _ => UnitKind::UnknownUnit,
-    }
-}
-
 fn classify_column_by_pattern(field_name: &str) -> ColumnKind {
     static SKIP_REGEXES: LazyLock<RegexSet> = LazyLock::new(|| {
-        RegexSet::new(vec![
+        RegexSet::new([
             r"^CDI.+$",
             r"^Transponder.+$",
             r"^Thermocouple.+$",
@@ -310,72 +287,6 @@ fn classify_column_by_pattern(field_name: &str) -> ColumnKind {
         return ColumnKind::Unknown;
     };
     ColumnKind::Parsed(column_spec.clone())
-}
-
-fn classify_column(field_name: &str) -> ColumnKind {
-    match field_name {
-        "GPS Fix Quality"
-        | "Number of Satellites"
-        | "Cross Track Error"
-        | "Destination Waypoint ID"
-        | "Range to Destination"
-        | "Bearing to Destination"
-        | "System Time"
-        | "Angle of Attack"
-        | "OAT"
-        | "Barometer Setting"
-        | "Density Altitude"
-        | "Wind Direction"
-        | "Wind Speed"
-        | "Heading Bug"
-        | "Altitude Bug"
-        | "Airspeed Bug"
-        | "Vertical Speed Bug"
-        | "Course"
-        | "Glideslope"
-        | "ELEV POSITION"
-        | "FLAPS POSITION"
-        | "PHEAT CONTACT"
-        | "FUEL PRESSURE"
-        | "Contacts"
-        | "EGT Leaning State" => ColumnKind::Skipped,
-        SESSION_TIME => ColumnKind::Parsed(ColumnSpec::new_with_unit(
-            DOUBLE_DECIMAL_TYPE,
-            Measurement::Time(TimeUnit::Second),
-        )),
-        "Lateral Accel" => ColumnKind::Parsed(ColumnSpec::new(DOUBLE_DECIMAL_TYPE)),
-        "Latitude" | "Longitude" => ColumnKind::Parsed(ColumnSpec::new(LAT_LONG_TYPE)),
-        "GPS Altitude" | "Pressure Altitude" => {
-            ColumnKind::Parsed(ColumnSpec::new(DataType::Int32))
-        }
-        "Ground Speed" | "Indicated Airspeed" | "True Airspeed" | "Turn Rate"
-        | "Vertical Speed" => ColumnKind::Parsed(ColumnSpec::new(RATE_TYPE)),
-        "Ground Track" | "Magnetic Heading" | "Mag Var" | "Pitch" | "Roll" => {
-            ColumnKind::Parsed(ColumnSpec::new(ANGLE_TYPE))
-        }
-        "Vertical Accel" | "Manifold Pressure" | "Fuel Pressure" | "Fuel Remaining" => {
-            ColumnKind::Parsed(ColumnSpec::new(SINGLE_DECIMAL_TYPE))
-        }
-        "Amps" => ColumnKind::Parsed(ColumnSpec::new_with_unit(
-            SINGLE_DECIMAL_TYPE,
-            Measurement::ElectricCurrent(ElectricCurrentUnit::Ampere),
-        )),
-        "Hobbs Time" | "Tach Time" => ColumnKind::Parsed(ColumnSpec::new_with_unit(
-            SINGLE_DECIMAL_TYPE,
-            Measurement::Time(TimeUnit::Hour),
-        )),
-        "AP Engaged" | "AP Roll Mode" => ColumnKind::Parsed(ColumnSpec::new(DataType::UInt8)),
-        "Oil Pressure" | "Oil Temp" => ColumnKind::Parsed(ColumnSpec::new(DataType::Int16)),
-        "Percent Power" => ColumnKind::Parsed(ColumnSpec::new_with_unit(
-            DataType::UInt8,
-            Measurement::Ratio(RatioUnit::Percent),
-        )),
-        "GPS Date & Time" => ColumnKind::Parsed(ColumnSpec::new(DataType::Timestamp(
-            arrow::datatypes::TimeUnit::Second,
-            Some("UTC".into()),
-        ))),
-        _ => classify_column_by_pattern(field_name),
-    }
 }
 
 #[cfg(test)]
