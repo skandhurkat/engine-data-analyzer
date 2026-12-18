@@ -130,6 +130,13 @@ LengthUnit: Length {
 );
 
 define_units!(
+MassUnit: Mass {
+    Kilogram => uom::si::mass::kilogram, "kg",
+    Pound => uom::si::mass::pound, "lb",
+}
+);
+
+define_units!(
 PressureUnit: Pressure {
     HectoPascal => uom::si::pressure::hectopascal, "hPa",
     InchOfMercury => uom::si::pressure::inch_of_mercury, "in Hg",
@@ -250,6 +257,7 @@ measurement! {
     ElectricCurrent(ElectricCurrentUnit),
     ElectricPotential(ElectricPotentialUnit),
     Length(LengthUnit),
+    Mass(MassUnit),
     Pressure(PressureUnit),
     Ratio(RatioUnit),
     Temperature(TemperatureUnit),
@@ -307,6 +315,12 @@ mod tests {
         3.5,
         Measurement::Length(LengthUnit::NauticalMile),
         3.0414_2
+    )]
+    #[case(
+        Measurement::Mass(MassUnit::Kilogram),
+        1.0,
+        Measurement::Mass(MassUnit::Pound),
+        2.2046_2
     )]
     #[case(
         Measurement::Pressure(PressureUnit::HectoPascal),
@@ -418,6 +432,8 @@ mod tests {
     #[case(Measurement::Length(LengthUnit::Kilometer))]
     #[case(Measurement::Length(LengthUnit::NauticalMile))]
     #[case(Measurement::Length(LengthUnit::StatuteMile))]
+    #[case(Measurement::Mass(MassUnit::Kilogram))]
+    #[case(Measurement::Mass(MassUnit::Pound))]
     #[case(Measurement::Pressure(PressureUnit::HectoPascal))]
     #[case(Measurement::Pressure(PressureUnit::InchOfMercury))]
     #[case(Measurement::Pressure(PressureUnit::PoundForcePerSquareInch))]
